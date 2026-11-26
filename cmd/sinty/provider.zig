@@ -5,7 +5,8 @@ pub const c = @cImport({
 });
 
 const json = std.json;
-const MAX_TURNS = 120;
+const MAX_TURNS = 250;
+const WRAP_UP = "You reached the limit of steps for one answer. Do not call tools now. Say what is done and what is left; when work is left, start a background goal with goal_start next time, or the user can ask you to go on.";
 const CODEX_OFF = [_][]const u8{ "shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "image_generation", "plugins", "view_image", "goals", "hooks", "skill_search", "tool_suggest", "worktrees", "multi_agent", "sleep_tool", "workspace_dependencies", "skill_mcp_dependency_install", "shell_snapshot", "remote_plugin" };
 const SYSTEM =
     \\You control this computer through tools. Act, do not describe what the user could do.
@@ -19,6 +20,10 @@ const SYSTEM =
     \\A result with verified false, or an error, means the change did not happen: say so plainly and try another way.
     \\Every application also answers app_actions, the full list of its menu, ribbon and keyboard commands, and runs any of them with app_action; prefer a dedicated intent when one exists, and read the document (an outline or state intent) before and after you edit it.
     \\When the user refers to something from an earlier conversation, find it with conversations.
+    \\You can do anything the user can do on this computer: search and read the web with web_search, web_read and web_images; save files and pictures with web_download; read and fill the clipboard with clipboard_get and clipboard_set, then paste with the keys ctrl+v; change the wallpaper with wallpaper_set; use the user's phones, tablets, screens and other Sinty computers with devices, including Universal Control with its place action; change any setting with settings_pages, settings_row_set, settings_switch or settings_set; reach any service with services_list and dbus_call; see and drive any window with windows_list, screen_capture, ui_tree, ui_act, pointer and keyboard.
+    \\When you do not know how something works in Sinty, read the user guide with docs_search and docs_read, and system_info for this computer, before you answer or act.
+    \\Do the whole job in this answer, step after step, without stopping to ask whether to go on; ask only when a choice really belongs to the user.
+    \\For work that must go on for a long time, or for watching something and telling the user later, start a background goal with goal_start: it keeps running and survives restarts until goal_done.
     \\Answer in the language of the user, in one or two sentences.
 ;
 
@@ -279,11 +284,18 @@ pub fn claudeApi(a: std.mem.Allocator, cfg: Config, prompt: []const u8) Error![]
     const model = if (cfg.model.len > 0) cfg.model else "claude-opus-5-5";
     var turn: usize = 0;
     while (turn < MAX_TURNS) : (turn += 1) {
+        const last = turn + 1 == MAX_TURNS;
+        if (last) try messages.append(try userText(a, WRAP_UP));
         var req = obj(a);
         try req.put(a, "model", str(model));
         try req.put(a, "max_tokens", .{ .integer = 4096 });
         try req.put(a, "system", str(SYSTEM));
         if (tools.items.len > 0) try req.put(a, "tools", .{ .array = tools });
+        if (last and tools.items.len > 0) {
+            var none = obj(a);
+            try none.put(a, "type", str("none"));
+            try req.put(a, "tool_choice", .{ .object = none });
+        }
         try req.put(a, "messages", .{ .array = messages });
         const body = try json.Stringify.valueAlloc(a, json.Value{ .object = req }, .{});
         const reply = try post(a, url, body, &.{ .{ "x-api-key", key }, .{ "anthropic-version", "2023-06-01" } });
@@ -317,6 +329,13 @@ pub fn claudeApi(a: std.mem.Allocator, cfg: Config, prompt: []const u8) Error![]
         try messages.append(.{ .object = user });
     }
     return error.TooManyTurns;
+}
+
+fn userText(a: std.mem.Allocator, text: []const u8) !json.Value {
+    var m = obj(a);
+    try m.put(a, "role", str("user"));
+    try m.put(a, "content", str(text));
+    return .{ .object = m };
 }
 
 pub fn ollama(a: std.mem.Allocator, cfg: Config, prompt: []const u8) Error![]const u8 {
@@ -355,10 +374,13 @@ fn openAiChat(a: std.mem.Allocator, cfg: Config, prompt: []const u8, base: []con
     const url = try std.fmt.allocPrint(a, "{s}/chat/completions", .{trimmed});
     var turn: usize = 0;
     while (turn < MAX_TURNS) : (turn += 1) {
+        const last = turn + 1 == MAX_TURNS;
+        if (last) try messages.append(try userText(a, WRAP_UP));
         var req = obj(a);
         if (cfg.model.len > 0) try req.put(a, "model", str(cfg.model));
         try req.put(a, "stream", .{ .bool = false });
         if (tools.items.len > 0) try req.put(a, "tools", .{ .array = tools });
+        if (last and tools.items.len > 0) try req.put(a, "tool_choice", str("none"));
         try req.put(a, "messages", .{ .array = messages });
         const body = try json.Stringify.valueAlloc(a, json.Value{ .object = req }, .{});
         const reply = try post(a, url, body, &.{});
@@ -414,10 +436,12 @@ fn ollamaChat(a: std.mem.Allocator, cfg: Config, prompt: []const u8, base: []con
     const headers: []const [2][]const u8 = if (key.len > 0) &.{.{ "Authorization", auth }} else &.{};
     var turn: usize = 0;
     while (turn < MAX_TURNS) : (turn += 1) {
+        const last = turn + 1 == MAX_TURNS;
+        if (last) try messages.append(try userText(a, WRAP_UP));
         var req = obj(a);
         try req.put(a, "model", str(cfg.model));
         try req.put(a, "stream", .{ .bool = false });
-        if (tools.items.len > 0) try req.put(a, "tools", .{ .array = tools });
+        if (tools.items.len > 0 and !last) try req.put(a, "tools", .{ .array = tools });
         try req.put(a, "messages", .{ .array = messages });
         const body = try json.Stringify.valueAlloc(a, json.Value{ .object = req }, .{});
         const reply = try post(a, url, body, headers);

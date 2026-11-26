@@ -77,6 +77,8 @@ var vkbdMgr: ?*c.zwp_virtual_keyboard_manager_v1 = null;
 var copyMgr: ?*c.zwlr_screencopy_manager_v1 = null;
 var xdgMgr: ?*c.zxdg_output_manager_v1 = null;
 var vptr: ?*c.zwlr_virtual_pointer_v1 = null;
+var dataMgr: ?*c.zwlr_data_control_manager_v1 = null;
+var dataDev: ?*c.zwlr_data_control_device_v1 = null;
 var wins: std.ArrayList(*Win) = .empty;
 var outs: std.ArrayList(*Out) = .empty;
 var nextId: u32 = 1;
@@ -289,6 +291,8 @@ fn onRegistry(_: ?*const anyopaque, target: ?*anyopaque, op: u32, _: [*c]const c
         copyMgr = @ptrCast(bind(reg, id, &c.zwlr_screencopy_manager_v1_interface, ver, 1));
     } else if (is(name, &c.zxdg_output_manager_v1_interface)) {
         xdgMgr = @ptrCast(bind(reg, id, &c.zxdg_output_manager_v1_interface, ver, 3));
+    } else if (is(name, &c.zwlr_data_control_manager_v1_interface)) {
+        dataMgr = @ptrCast(bind(reg, id, &c.zwlr_data_control_manager_v1_interface, ver, 1));
     }
     return 0;
 }
@@ -327,6 +331,10 @@ fn connect() bool {
         if (o.name.len != 0) continue;
         const x = c.zxdg_output_manager_v1_get_xdg_output(xdgMgr, o.o);
         _ = c.wl_proxy_add_dispatcher(@ptrCast(x), onXdgOut, o, null);
+    }
+    if (dataMgr != null and seat != null) {
+        dataDev = c.zwlr_data_control_manager_v1_get_data_device(dataMgr, seat);
+        _ = c.wl_proxy_add_dispatcher(@ptrCast(dataDev), onDevice, null, null);
     }
     _ = c.wl_display_roundtrip(display);
     _ = c.wl_display_roundtrip(display);
@@ -1005,4 +1013,242 @@ pub fn capture(a: std.mem.Allocator, args: std.json.Value) mcp.Outcome {
     const px = if (lw > 0) @as(f64, @floatFromInt(lw)) / (@as(f64, @floatFromInt(f.w)) * imgScale) else 1 / imgScale;
     const meta = std.fmt.allocPrint(a, "{{\"origin_x\":{d},\"origin_y\":{d},\"points_per_image_pixel\":{d:.4},\"note\":\"screen point = origin + image pixel * points_per_image_pixel\"}}", .{ ox, oy, px }) catch return fail("out of memory");
     return .{ .text = meta, .image = png };
+}
+
+const Offer = struct {
+    h: ?*c.zwlr_data_control_offer_v1,
+    mimes: std.ArrayList([]u8) = .empty,
+};
+
+pub const Served = struct { mime: []const u8, data: []const u8 };
+
+var offers: std.ArrayList(*Offer) = .empty;
+var selection: ?*Offer = null;
+var source: ?*c.zwlr_data_control_source_v1 = null;
+var served: std.ArrayList(Served) = .empty;
+
+fn dropOffer(o: *Offer) void {
+    c.zwlr_data_control_offer_v1_destroy(o.h);
+    for (o.mimes.items) |m| gpa.free(m);
+    o.mimes.deinit(gpa);
+    gpa.destroy(o);
+}
+
+fn keepOnly(keep: ?*Offer) void {
+    var i: usize = 0;
+    while (i < offers.items.len) {
+        const o = offers.items[i];
+        if (o == keep) {
+            i += 1;
+            continue;
+        }
+        _ = offers.swapRemove(i);
+        dropOffer(o);
+    }
+}
+
+fn offerOf(h: ?*anyopaque) ?*Offer {
+    for (offers.items) |o| {
+        if (@as(?*anyopaque, @ptrCast(o.h)) == h) return o;
+    }
+    return null;
+}
+
+fn onOffer(data: ?*const anyopaque, _: ?*anyopaque, op: u32, _: [*c]const c.wl_message, args: [*c]c.wl_argument) callconv(.c) c_int {
+    if (op != 0) return 0;
+    const o: *Offer = @ptrCast(@alignCast(@constCast(data.?)));
+    o.mimes.append(gpa, dup(args[0].s)) catch {};
+    return 0;
+}
+
+fn onDevice(_: ?*const anyopaque, _: ?*anyopaque, op: u32, _: [*c]const c.wl_message, args: [*c]c.wl_argument) callconv(.c) c_int {
+    switch (op) {
+        0 => {
+            const o = gpa.create(Offer) catch return 0;
+            o.* = .{ .h = @ptrCast(args[0].o) };
+            offers.append(gpa, o) catch return 0;
+            _ = c.wl_proxy_add_dispatcher(@ptrCast(o.h), onOffer, o, null);
+        },
+        1 => {
+            selection = if (args[0].o == null) null else offerOf(args[0].o);
+            keepOnly(selection);
+        },
+        2 => {
+            keepOnly(null);
+            selection = null;
+            c.zwlr_data_control_device_v1_destroy(dataDev);
+            dataDev = null;
+        },
+        3 => keepOnly(selection),
+        else => {},
+    }
+    return 0;
+}
+
+const Write = struct { fd: c_int, data: []u8 };
+
+fn writeAll(w: Write) void {
+    defer gpa.free(w.data);
+    defer _ = c.close(w.fd);
+    var off: usize = 0;
+    while (off < w.data.len) {
+        const n = c.write(w.fd, w.data.ptr + off, w.data.len - off);
+        if (n <= 0) return;
+        off += @intCast(n);
+    }
+}
+
+fn onSource(_: ?*const anyopaque, target: ?*anyopaque, op: u32, _: [*c]const c.wl_message, args: [*c]c.wl_argument) callconv(.c) c_int {
+    switch (op) {
+        0 => {
+            const want = std.mem.span(args[0].s);
+            const fd = args[1].h;
+            for (served.items) |s| {
+                if (!std.mem.eql(u8, s.mime, want)) continue;
+                const copy = gpa.dupe(u8, s.data) catch break;
+                const t = std.Thread.spawn(.{}, writeAll, .{Write{ .fd = fd, .data = copy }}) catch {
+                    gpa.free(copy);
+                    break;
+                };
+                t.detach();
+                return 0;
+            }
+            _ = c.close(fd);
+        },
+        1 => {
+            if (@as(?*anyopaque, @ptrCast(source)) == target) {
+                c.zwlr_data_control_source_v1_destroy(source);
+                source = null;
+                freeServed();
+            } else c.zwlr_data_control_source_v1_destroy(@ptrCast(target));
+        },
+        else => {},
+    }
+    return 0;
+}
+
+fn freeServed() void {
+    for (served.items) |s| {
+        gpa.free(s.mime.ptr[0 .. s.mime.len + 1]);
+        gpa.free(s.data);
+    }
+    served.clearRetainingCapacity();
+}
+
+pub const Clip = struct { mime: []const u8, data: []const u8, mimes: []const []const u8 };
+
+const PREFER = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/svg+xml", "text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", "text/html" };
+
+fn wanted(kind: []const u8, mime: []const u8) bool {
+    if (kind.len == 0) return true;
+    if (std.mem.eql(u8, kind, "image")) return std.mem.startsWith(u8, mime, "image/");
+    if (std.mem.eql(u8, kind, "files")) return std.mem.eql(u8, mime, "text/uri-list");
+    if (std.mem.eql(u8, kind, "html")) return std.mem.eql(u8, mime, "text/html");
+    if (std.mem.eql(u8, kind, "text")) return std.mem.startsWith(u8, mime, "text/plain") or std.mem.eql(u8, mime, "UTF8_STRING") or std.mem.eql(u8, mime, "STRING") or std.mem.eql(u8, mime, "TEXT");
+    return std.mem.eql(u8, kind, mime);
+}
+
+fn pick(a: std.mem.Allocator, mimes: []const []const u8, kind: []const u8) ?[]const u8 {
+    for (PREFER) |p| {
+        if (!wanted(kind, p)) continue;
+        for (mimes) |m| {
+            if (std.mem.eql(u8, m, p)) return a.dupe(u8, m) catch null;
+        }
+    }
+    for (mimes) |m| {
+        if (wanted(kind, m) and (kind.len > 0 or std.mem.startsWith(u8, m, "image/"))) return a.dupe(u8, m) catch null;
+    }
+    return null;
+}
+
+pub const ClipError = error{ NoCompositor, NotAllowed, Empty, NoSuchType, Failed };
+
+pub fn clipboardRead(a: std.mem.Allocator, kind: []const u8) ClipError!Clip {
+    if (!enter()) return error.NoCompositor;
+    if (dataDev == null) {
+        leave();
+        return error.NotAllowed;
+    }
+    _ = c.wl_display_roundtrip(display);
+    if (source != null) {
+        var ms: std.ArrayList([]const u8) = .empty;
+        for (served.items) |s| ms.append(a, a.dupe(u8, s.mime) catch "") catch {};
+        const mime = pick(a, ms.items, kind) orelse {
+            leave();
+            return error.NoSuchType;
+        };
+        for (served.items) |s| {
+            if (std.mem.eql(u8, s.mime, mime)) {
+                const data = a.dupe(u8, s.data) catch "";
+                leave();
+                return .{ .mime = mime, .data = data, .mimes = ms.items };
+            }
+        }
+    }
+    const sel = selection orelse {
+        leave();
+        return error.Empty;
+    };
+    var ms: std.ArrayList([]const u8) = .empty;
+    for (sel.mimes.items) |m| ms.append(a, a.dupe(u8, m) catch "") catch {};
+    const mime = pick(a, ms.items, kind) orelse {
+        leave();
+        return error.NoSuchType;
+    };
+    var fds: [2]c_int = undefined;
+    if (c.pipe2(&fds, c.O_CLOEXEC) != 0) {
+        leave();
+        return error.Failed;
+    }
+    const mz = a.dupeZ(u8, mime) catch {
+        leave();
+        return error.Failed;
+    };
+    c.zwlr_data_control_offer_v1_receive(sel.h, mz.ptr, fds[1]);
+    _ = c.close(fds[1]);
+    leave();
+    defer _ = c.close(fds[0]);
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [65536]u8 = undefined;
+    while (out.items.len < 64 * 1024 * 1024) {
+        var p = c.struct_pollfd{ .fd = fds[0], .events = c.POLLIN, .revents = 0 };
+        if (c.poll(&p, 1, 5000) <= 0) return error.Failed;
+        const n = c.read(fds[0], &buf, buf.len);
+        if (n < 0) return error.Failed;
+        if (n == 0) break;
+        out.appendSlice(a, buf[0..@intCast(n)]) catch return error.Failed;
+    }
+    return .{ .mime = mime, .data = out.items, .mimes = ms.items };
+}
+
+pub fn clipboardWrite(items: []const Served) ClipError!void {
+    if (items.len == 0) return error.Empty;
+    if (!enter()) return error.NoCompositor;
+    defer leave();
+    if (dataDev == null or dataMgr == null) return error.NotAllowed;
+    const s = c.zwlr_data_control_manager_v1_create_data_source(dataMgr) orelse return error.Failed;
+    if (source) |old| c.zwlr_data_control_source_v1_destroy(old);
+    source = null;
+    freeServed();
+    for (items) |it| {
+        const m = gpa.dupeZ(u8, it.mime) catch return error.Failed;
+        const d = gpa.dupe(u8, it.data) catch return error.Failed;
+        served.append(gpa, .{ .mime = m, .data = d }) catch return error.Failed;
+        c.zwlr_data_control_source_v1_offer(s, m.ptr);
+    }
+    _ = c.wl_proxy_add_dispatcher(@ptrCast(s), onSource, null, null);
+    source = s;
+    c.zwlr_data_control_device_v1_set_selection(dataDev, s);
+    var i: usize = 0;
+    while (i < 50) : (i += 1) {
+        _ = c.wl_display_roundtrip(display);
+        if (source == null) return error.Failed;
+        if (selection) |sel| {
+            for (sel.mimes.items) |m| {
+                if (std.mem.eql(u8, m, items[0].mime)) return;
+            }
+        }
+        c.g_usleep(WAIT_STEP_US);
+    }
+    return error.Failed;
 }

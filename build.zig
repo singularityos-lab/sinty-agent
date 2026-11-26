@@ -9,6 +9,7 @@ const PROTOCOLS = [_][]const u8{
     "wlr-virtual-pointer-unstable-v1",
     "wlr-screencopy-unstable-v1",
     "xdg-output-unstable-v1",
+    "wlr-data-control-unstable-v1",
 };
 
 fn protocols(b: *std.Build, mod: *std.Build.Module) void {
@@ -26,7 +27,7 @@ fn protocols(b: *std.Build, mod: *std.Build.Module) void {
     }
 }
 
-fn exe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+fn exe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, test_step: *std.Build.Step) void {
     const mod = b.createModule(.{
         .root_source_file = b.path(root),
         .target = target,
@@ -38,10 +39,12 @@ fn exe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.Reso
     mod.linkSystemLibrary("gio-unix-2.0", .{});
     if (std.mem.eql(u8, name, "sinty-agentd")) {
         protocols(b, mod);
+        mod.linkSystemLibrary("libsoup-3.0", .{});
         const o = b.addOptions();
         o.addOption([]const u8, "test_trust", b.option([]const u8, "test-trust", "extra trusted programs, for tests only") orelse "");
         o.addOption([]const u8, "test_remote", b.option([]const u8, "test-remote", "extra remote-control programs, for tests only") orelse "");
         mod.addOptions("build_options", o);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }
     b.installArtifact(b.addExecutable(.{ .name = name, .root_module = mod }));
 }
@@ -50,8 +53,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    exe(b, "sinty-agentd", "cmd/sinty-agentd/main.zig", target, optimize);
-    exe(b, "sinty-agent", "cmd/sinty-agent/main.zig", target, optimize);
+    const test_step = b.step("test", "run tests");
+    exe(b, "sinty-agentd", "cmd/sinty-agentd/main.zig", target, optimize, test_step);
+    exe(b, "sinty-agent", "cmd/sinty-agent/main.zig", target, optimize, test_step);
 
     const sinty = b.createModule(.{ .root_source_file = b.path("cmd/sinty/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     sinty.addIncludePath(b.path("cmd/sinty"));
@@ -73,7 +77,8 @@ pub fn build(b: *std.Build) void {
     b.installFile("data/tour/77-sinty-ai-reach.slide", "share/singularity/tour/77-sinty-ai-reach.slide");
     b.installFile("data/tour/78-sinty-ai-setup.slide", "share/singularity/tour/78-sinty-ai-setup.slide");
 
-    const test_step = b.step("test", "run tests");
+    b.installDirectory(.{ .source_dir = b.path("data/docs"), .install_dir = .prefix, .install_subdir = "share/sinty-agent/docs" });
+
     for ([_][]const u8{ "cmd/sinty-agentd/policy.zig", "cmd/sinty-agentd/mcp.zig", "cmd/sinty-agentd/catalog.zig", "cmd/sinty-agentd/changes.zig", "cmd/sinty-agentd/tasks.zig", "cmd/sinty-agentd/search.zig" }) |root| {
         const mod = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize });
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);

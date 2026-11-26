@@ -17,8 +17,10 @@
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
+#include "wlr-data-control-unstable-v1-client-protocol.h"
 #include <glib.h>
 #include <zlib.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
