@@ -10,6 +10,11 @@ time.sleep(2)
 for x in os.listdir(os.environ["XDG_RUNTIME_DIR"]):
     if x.startswith("wayland-") and not x.endswith(".lock"):
         env["WAYLAND_DISPLAY"] = x
+mmlog = home + "/modem.jsonl"
+if APP == "dev.sinty.phone":
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    mm = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mm.py"), mmlog], env=env)
+    time.sleep(1)
 d = subprocess.Popen([BIN + "/sinty-agentd"], env=env)
 time.sleep(1)
 a = subprocess.Popen([EXE] + ([] if APP == "dev.sinty.files" else ["--gapplication-service"]), env=env, stdout=subprocess.DEVNULL, stderr=open(home + "/app.log", "w"))
@@ -167,15 +172,64 @@ def passwords():
     leaked = [os.path.join(r, f) for r, _, fs in os.walk(home) for f in fs if f != "clipboard.jsonl" and "SECRET-" in open(os.path.join(r, f), errors="ignore").read()]
     check("no password in receipts or logs", not leaked, leaked)
 
+def phone():
+    def modem():
+        return [json.loads(l) for l in open(mmlog)] if os.path.exists(mmlog) else []
+    def status():
+        return json.loads(invoke("phone_status")[1])
+    def wait(pred, secs=5):
+        end = time.time() + secs
+        while time.time() < end:
+            v = pred()
+            if v:
+                return v
+            time.sleep(0.2)
+        return pred()
+    tool_mode("autopilot")
+    check("the phone sees a modem that can call", wait(lambda: status()["can_call"]), status())
+    check("a bad number is refused", invoke("phone_dial", number="call mom")[0])
+    e, t = invoke("phone_dial", number="+39 333 1234567")
+    check("phone_dial places the call", not e and json.loads(t)["number"] == "+39 333 1234567", t)
+    check("the modem was asked to call that number", [m for m in modem() if m["ev"] == "create" and m["number"] == "+39 333 1234567"] and [m for m in modem() if m["ev"] == "Start"], modem())
+    live = wait(lambda: [c for c in status()["calls"] if c["state"] == "active"])
+    check("the call goes active", live, status())
+    e, t = invoke("phone_keys", keys="12#")
+    check("phone_keys presses keys in the call", not e and [m["args"] for m in modem() if m["ev"] == "SendDtmf"] == [["1"], ["2"], ["#"]], (t, modem()))
+    check("phone_keys refuses letters", invoke("phone_keys", keys="ab")[0])
+    e, t = invoke("phone_mute", on=True)
+    check("phone_mute mutes the microphone", not e and json.loads(t)["muted"] and [m for m in modem() if m["ev"] == "SetMute" and m["args"] == [True]], (t, modem()))
+    e, t = invoke("phone_hang_up")
+    check("phone_hang_up ends it", not e and [m for m in modem() if m["ev"] == "Hangup"], (t, modem()))
+    check("no call is left", wait(lambda: status()["calls"] == []), status())
+    hist = wait(lambda: json.loads(invoke("phone_history")[1]))
+    check("phone_history shows the outgoing call", hist and hist[0]["number"] == "+39 333 1234567" and hist[0]["direction"] == "outgoing" and hist[0]["answered"], hist)
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    ring = lambda n: bus.call_sync("org.freedesktop.ModemManager1", "/org/freedesktop/ModemManager1/Modem/0", "dev.sinty.FakeModem", "Ring", GLib.Variant("(s)", (n,)), GLib.VariantType("(o)"), 0, 5000, None).unpack()[0]
+    ring("+39 02 555 0101")
+    check("an incoming call shows as ringing", wait(lambda: [c for c in status()["calls"] if c["state"] == "ringing_in" and c["incoming"]]), status())
+    e, t = invoke("phone_answer")
+    check("phone_answer picks it up", not e and json.loads(t)["state"] == "active" and [m for m in modem() if m["ev"] == "Accept"], (t, modem()))
+    check("answering twice is refused", invoke("phone_answer")[0])
+    invoke("phone_hang_up")
+    p = ring("+39 06 777 8888")
+    wait(lambda: status()["calls"])
+    bus.call_sync("org.freedesktop.ModemManager1", "/org/freedesktop/ModemManager1/Modem/0", "dev.sinty.FakeModem", "RemoteHangup", GLib.Variant("(o)", (p,)), None, 0, 5000, None)
+    missed = wait(lambda: json.loads(invoke("phone_history", missed=True)[1]))
+    check("phone_history lists the missed call", missed and missed[0]["number"] == "+39 06 777 8888" and missed[0]["missed"], missed)
+    check("phone_history filters by number", [x["number"] for x in json.loads(invoke("phone_history", number="0255")[1])] == ["+39 02 555 0101"])
+    check("hanging up with no call fails", invoke("phone_hang_up")[0])
+    e, t = invoke("phone_prepare", number="+39 333 0000000")
+    check("phone_prepare opens the keypad with the number", not e, t)
+
 def tool_mode(m):
     subprocess.run([BIN + "/sinty-agent", "mode", m], capture_output=True, timeout=10)
 
-{"dev.sinty.notes": notes, "dev.sinty.tasks": tasks, "dev.sinty.camera": camera, "dev.sinty.files": files, "dev.sinty.edit": edit, "dev.sinty.browser": browser, "dev.sinty.write": write, "dev.sinty.calendar": calendar, "dev.sinty.passwords": passwords}[APP]()
+{"dev.sinty.notes": notes, "dev.sinty.tasks": tasks, "dev.sinty.camera": camera, "dev.sinty.files": files, "dev.sinty.edit": edit, "dev.sinty.browser": browser, "dev.sinty.write": write, "dev.sinty.calendar": calendar, "dev.sinty.passwords": passwords, "dev.sinty.phone": phone}[APP]()
 check("context", not tool("app_context", app=APP)[0])
 check("unknown intent fails", invoke("nope")[0])
 tool_mode("plan")
-w = {"dev.sinty.notes": "note_create", "dev.sinty.tasks": "task_add", "dev.sinty.files": "files_mkdir", "dev.sinty.edit": "edit_insert", "dev.sinty.browser": "browser_open", "dev.sinty.write": "write_type", "dev.sinty.calendar": "calendar_add"}.get(APP)
-check("plan refuses writes", w is None or invoke(w, title="x", text="x", path="/nonexistent/x")[0])
+w = {"dev.sinty.notes": "note_create", "dev.sinty.tasks": "task_add", "dev.sinty.files": "files_mkdir", "dev.sinty.edit": "edit_insert", "dev.sinty.browser": "browser_open", "dev.sinty.write": "write_type", "dev.sinty.calendar": "calendar_add", "dev.sinty.phone": "phone_dial"}.get(APP)
+check("plan refuses writes", w is None or invoke(w, title="x", text="x", path="/nonexistent/x", number="+39 333 1234567")[0])
 try:
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
     path = "/" + APP.replace(".", "/").replace("-", "_")
@@ -183,7 +237,7 @@ try:
     check("stranger refused", False)
 except GLib.Error as x:
     check("stranger refused", "AccessDenied" in x.message or "only the system agent" in x.message, x.message)
-for p in (a, d, b):
+for p in (a, d, b) + ((mm,) if APP == "dev.sinty.phone" else ()):
     p.terminate()
 print("app=%d" % len(fails))
 sys.exit(1 if fails else 0)
