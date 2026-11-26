@@ -45,7 +45,7 @@ fn errorText(a: std.mem.Allocator, err: [*c]c.GError) []const u8 {
     return a.dupe(u8, std.mem.span(err.*.message)) catch "the call failed";
 }
 
-const Arg = enum { id, output, side, start, end, app, url, text, uris, thread, address, body, player, media_action, key, message, batch, always };
+const Arg = enum { id, output, side, start, end, app, url, text, uris, thread, address, body, player, media_action, key, message, batch, always, feature, enabled };
 
 const Action = struct { name: []const u8, method: [:0]const u8, args: []const Arg = &.{}, risk: policy.Risk, outside: bool = false };
 
@@ -54,7 +54,11 @@ const ACTIONS = [_]Action{
     .{ .name = "get", .method = "GetDevice", .args = &.{.id}, .risk = .read },
     .{ .name = "refresh", .method = "Refresh", .risk = .read },
     .{ .name = "pair", .method = "RequestPair", .args = &.{.id}, .risk = .undoable },
+    .{ .name = "reject_pair", .method = "RejectPair", .args = &.{.id}, .risk = .undoable },
     .{ .name = "unpair", .method = "Unpair", .args = &.{.id}, .risk = .irreversible },
+    .{ .name = "connect", .method = "ConnectAddress", .args = &.{.address}, .risk = .undoable },
+    .{ .name = "set_feature", .method = "SetPluginEnabled", .args = &.{ .id, .feature, .enabled }, .risk = .undoable },
+    .{ .name = "always_allow_files", .method = "SetAlwaysAllowFiles", .args = &.{ .id, .enabled }, .risk = .undoable },
     .{ .name = "place", .method = "PlaceInput", .args = &.{ .id, .output, .side, .start, .end }, .risk = .undoable },
     .{ .name = "unplace", .method = "RemoveInput", .args = &.{.id}, .risk = .undoable },
     .{ .name = "can_move_app", .method = "CanMoveApp", .args = &.{.app}, .risk = .read },
@@ -121,7 +125,7 @@ pub fn devices(a: std.mem.Allocator, args: std.json.Value) mcp.Outcome {
         switch (arg) {
             .start, .end => c.g_variant_builder_add_value(b, c.g_variant_new_int32(@intCast(std.math.clamp(int(args, key) orelse 0, 0, @as(i64, 1 << 30))))),
             .thread => c.g_variant_builder_add_value(b, c.g_variant_new_int64(int(args, key) orelse return fail("missing thread"))),
-            .always => c.g_variant_builder_add_value(b, c.g_variant_new_boolean(@intFromBool(flag(args, key)))),
+            .always, .enabled => c.g_variant_builder_add_value(b, c.g_variant_new_boolean(@intFromBool(flag(args, key)))),
             .uris => {
                 const v = if (args == .object) args.object.get("uris") else null;
                 if (v == null or v.? != .array or v.?.array.items.len == 0) return fail("missing uris");
