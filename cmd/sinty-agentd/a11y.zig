@@ -174,11 +174,58 @@ pub fn tree(a: std.mem.Allocator, pid: i64, x: i32, y: i32) mcp.Outcome {
     return .{ .text = std.json.Stringify.valueAlloc(a, out.items, .{ .emit_null_optional_fields = false }) catch return fail("out of memory") };
 }
 
+pub const Spot = struct { pid: i64, x: i32, y: i32 };
+
+const Ref = struct { name: [:0]const u8, path: [:0]const u8 };
+
+fn parseRef(a: std.mem.Allocator, ref: []const u8) ?Ref {
+    const bar = std.mem.indexOfScalar(u8, ref, '|') orelse return null;
+    const name = a.dupeZ(u8, ref[0..bar]) catch return null;
+    const path = a.dupeZ(u8, ref[bar + 1 ..]) catch return null;
+    if (c.g_variant_is_object_path(path.ptr) == 0 or c.g_dbus_is_unique_name(name.ptr) == 0) return null;
+    return .{ .name = name, .path = path };
+}
+
+pub fn offers(a: std.mem.Allocator, ref: []const u8, action: []const u8) bool {
+    const r = parseRef(a, ref) orelse return false;
+    const conn = connect() orelse return false;
+    defer c.g_object_unref(conn);
+    const list = callOn(conn, r.name.ptr, r.path.ptr, "org.a11y.atspi.Action", "GetActions", null, "(a(sss))") orelse return false;
+    defer c.g_variant_unref(list);
+    const items = c.g_variant_get_child_value(list, 0);
+    defer c.g_variant_unref(items);
+    var i: usize = 0;
+    while (i < c.g_variant_n_children(items)) : (i += 1) {
+        const e = c.g_variant_get_child_value(items, i);
+        defer c.g_variant_unref(e);
+        const f = c.g_variant_get_child_value(e, 0);
+        defer c.g_variant_unref(f);
+        if (std.mem.eql(u8, std.mem.span(c.g_variant_get_string(f, null)), action)) return true;
+    }
+    return false;
+}
+
+pub fn spot(a: std.mem.Allocator, ref: []const u8) ?Spot {
+    const r = parseRef(a, ref) orelse return null;
+    const conn = connect() orelse return null;
+    defer c.g_object_unref(conn);
+    const pid = pidOf(conn, r.name.ptr);
+    if (pid <= 0) return null;
+    const ext = callOn(conn, r.name.ptr, r.path.ptr, "org.a11y.atspi.Component", "GetExtents", c.g_variant_new("(u)", COORD_WINDOW), "((iiii))") orelse return null;
+    defer c.g_variant_unref(ext);
+    var x: i32 = 0;
+    var y: i32 = 0;
+    var w: i32 = 0;
+    var h: i32 = 0;
+    c.g_variant_get(ext, "((iiii))", &x, &y, &w, &h);
+    if (w <= 0 or h <= 0) return null;
+    return .{ .pid = pid, .x = x + @divTrunc(w, 2), .y = y + @divTrunc(h, 2) };
+}
+
 pub fn act(a: std.mem.Allocator, ref: []const u8, action: []const u8, text: ?[]const u8) mcp.Outcome {
-    const bar = std.mem.indexOfScalar(u8, ref, '|') orelse return fail("bad ref");
-    const name = a.dupeZ(u8, ref[0..bar]) catch return fail("out of memory");
-    const path = a.dupeZ(u8, ref[bar + 1 ..]) catch return fail("out of memory");
-    if (c.g_variant_is_object_path(path.ptr) == 0 or c.g_dbus_is_unique_name(name.ptr) == 0) return fail("bad ref");
+    const target = parseRef(a, ref) orelse return fail("bad ref");
+    const name = target.name;
+    const path = target.path;
     const conn = connect() orelse return fail("the accessibility bus is not available");
     defer c.g_object_unref(conn);
     if (std.mem.eql(u8, action, "focus")) {

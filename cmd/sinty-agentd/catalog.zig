@@ -116,7 +116,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "ui_act",
-        .description = "Act on one element from ui_tree: action is one of its actions (such as click), focus, or set_text with text.",
+        .description = "Act on one element from ui_tree: action is one of its actions, focus, set_text with text, or click, which presses it on screen when the element has no click action of its own (check boxes, switches, list rows).",
         .schema = "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"ref\",\"action\"]}",
         .risk = .irreversible,
     },

@@ -1112,6 +1112,10 @@ fn run(a: std.mem.Allocator, name: []const u8, args: std.json.Value) mcp.Outcome
         const ref = str(args, "ref") orelse return fail("missing ref");
         const action = str(args, "action") orelse return fail("missing action");
         const t = str(args, "text");
+        if (std.mem.eql(u8, action, "click") and !a11y.offers(a, ref, "click")) {
+            const at = a11y.spot(a, ref) orelse return fail("this element has no click action and no place on screen");
+            return wl.clickInWindowOf(at.pid, at.x, at.y);
+        }
         return a11y.act(a, ref, action, if (t) |x| x else null);
     }
     if (std.mem.eql(u8, name, "settings_schemas")) return settingsSchemas(a, args);

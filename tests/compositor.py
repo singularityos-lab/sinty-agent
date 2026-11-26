@@ -7,7 +7,7 @@ rt = os.environ["XDG_RUNTIME_DIR"]
 base = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, XDG_DATA_HOME=home, XDG_CACHE_HOME=home, XDG_STATE_HOME=home)
 base.pop("DISPLAY", None)
 log = open(home + "/labwc.log", "w")
-lab = subprocess.Popen(os.environ.get("LABWC", "labwc").split(), env=dict(base, WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1", LIBSEAT_BACKEND="noop", WLR_HEADLESS_OUTPUTS="2"), stdout=log, stderr=log)
+lab = subprocess.Popen(os.environ.get("LABWC", "labwc").split(), env=dict(base, WLR_BACKENDS="headless", WLR_RENDERER=os.environ.get("LABWC_RENDERER", "pixman"), WLR_LIBINPUT_NO_DEVICES="1", LIBSEAT_BACKEND="noop", WLR_HEADLESS_OUTPUTS="2"), stdout=log, stderr=log)
 time.sleep(2)
 if lab.poll() is not None:
     log.flush(); print("labwc gone", open(home + "/labwc.log", errors="replace").read()[-1500:]); sys.exit(1)
@@ -26,7 +26,7 @@ def note(s):
 def act(app):
     w = Gtk.ApplicationWindow(application=app, title="Estranea", default_width=500, default_height=300)
     b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-    btn = Gtk.Button(label="Premi", hexpand=True, vexpand=True)
+    btn = Gtk.Button(label="Premi", hexpand=True, vexpand=True, focus_on_click=False)
     btn.connect("clicked", lambda *_: note("clicked"))
     e = Gtk.Entry()
     e.connect("changed", lambda x: note("text=" + x.get_text()))

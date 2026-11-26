@@ -594,6 +594,36 @@ pub fn placeOfWindow(id: i64) ?WindowPlace {
     return .{ .pid = w.pid, .x = w.x, .y = w.y };
 }
 
+pub fn clickInWindowOf(pid: i64, x: i64, y: i64) mcp.Outcome {
+    if (!enter()) return fail(NO_COMPOSITOR);
+    defer leave();
+    if (consentOpen()) return fail(CONSENT_OPEN);
+    if (vptrMgr == null) return fail("the compositor does not allow this");
+    if (vptr == null) vptr = c.zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vptrMgr, seat);
+    refresh();
+    var hit: ?*Win = null;
+    for (wins.items) |w| {
+        if (w.pid != pid or w.minimized) continue;
+        if (hit == null or w.activated) hit = w;
+    }
+    const w = hit orelse return fail("the element has no window on screen");
+    if (!w.activated) {
+        c.zwlr_foreign_toplevel_handle_v1_activate(w.h, seat);
+        settle();
+        refresh();
+    }
+    if (moveTo(w.x + x, w.y + y)) |e| return fail(e);
+    pointer_x = w.x + x;
+    pointer_y = w.y + y;
+    pointer_moved = true;
+    settle();
+    press(BTN_LEFT, true);
+    settle();
+    press(BTN_LEFT, false);
+    settle();
+    return .{ .text = "clicked it on screen, since it has no click action of its own" };
+}
+
 pub fn consentBlocked() bool {
     if (!enter()) return false;
     defer leave();
