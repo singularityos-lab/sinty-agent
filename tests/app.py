@@ -10,6 +10,26 @@ time.sleep(2)
 for x in os.listdir(os.environ["XDG_RUNTIME_DIR"]):
     if x.startswith("wayland-") and not x.endswith(".lock"):
         env["WAYLAND_DISPLAY"] = x
+if APP in ("dev.sinty.ledstudio", "dev.sinty.backups"):
+    sch = home + "/schemas"
+    os.makedirs(sch)
+    for real in os.environ.get("SINTY_DESKTOP_SCHEMAS", "").split(":"):
+        for f in os.listdir(real):
+            if f.endswith(".gschema.xml"):
+                open(os.path.join(sch, f), "w").write(open(os.path.join(real, f)).read())
+    subprocess.run(["glib-compile-schemas", sch], check=True)
+    env["GSETTINGS_SCHEMA_DIR"] = sch
+    env["GSETTINGS_BACKEND"] = "keyfile"
+bkdest = tempfile.mkdtemp()
+if APP == "dev.sinty.backups":
+    os.makedirs(home + "/glib-2.0/settings")
+    open(home + "/glib-2.0/settings/keyfile", "w").write("[dev/sinty/backups]\nproviders=['userdata']\nfrequency='manual'\nstart-delay=100000\nnotify-completed=false\npause-on-battery=false\nexclusions=['.cache', 'schemas', 'run', '*.log', '*.jsonl', 'glib-2.0', 'sinty-agent']\n")
+    open(home + "/backups.conf", "w").write("[Backups]\nBackend=local\nProviders=userdata;\nDestinations=*;\n")
+    env["SINGULARITY_BACKUPS_CONFIG"] = home + "/backups.conf"
+    os.makedirs(home + "/Documents")
+    open(home + "/Documents/note.txt", "w").write("first draft\n")
+    bk = subprocess.Popen([os.path.join(os.path.dirname(EXE), "singularity-backups-daemon"), "--gapplication-service"], env=env, stdout=subprocess.DEVNULL, stderr=open(home + "/daemon.log", "w"))
+    time.sleep(1)
 mmlog = home + "/modem.jsonl"
 if APP == "dev.sinty.phone":
     env["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
@@ -221,14 +241,102 @@ def phone():
     e, t = invoke("phone_prepare", number="+39 333 0000000")
     check("phone_prepare opens the keypad with the number", not e, t)
 
+def ledstudio():
+    def scenes():
+        return json.loads(invoke("led_scenes")[1])
+    def stored(key):
+        kf = os.path.join(home, "glib-2.0", "settings", "keyfile")
+        for l in open(kf) if os.path.exists(kf) else []:
+            if l.startswith(key + "="):
+                return l.split("=", 1)[1].strip().strip("'")
+        return None
+    s0 = scenes()
+    check("led_scenes shows the matrix and the built-in scenes", s0["matrix"]["scene"] == "clock" and "clock" in s0["builtin"] and s0["saved"] == [], s0)
+    check("empty text is refused", invoke("led_show_text", text="  ")[0])
+    e, t = invoke("led_show_text", text="Ciao {time}", scroll="always", brightness=5)
+    r = json.loads(t) if not e else {}
+    check("led_show_text saves a scene and shows it", not e and r["scene"] == "custom:ciao-time" and r["previous_scene"] == "clock" and r["enabled"], t)
+    f = os.path.join(home, "sinty", "led-scenes", "ciao-time.json")
+    scene = json.load(open(f)) if os.path.exists(f) else {}
+    layer = (scene.get("layers") or [{}])[0]
+    check("the scene file holds the text, the scroll and the level", layer.get("text") == "Ciao {time}" and layer.get("scroll") == "always" and layer.get("level") == 5, scene)
+    check("the matrix setting is written for the desktop to read", stored("led-matrix-scene") == "custom:ciao-time", open(os.path.join(home, "glib-2.0", "settings", "keyfile")).read() if os.path.exists(os.path.join(home, "glib-2.0", "settings", "keyfile")) else "no keyfile")
+    check("the saved scene is listed", "custom:ciao-time" in scenes()["saved"])
+    e, t = invoke("led_use", scene="battery")
+    check("led_use switches to a built-in scene and says what it replaced", not e and json.loads(t)["scene"] == "battery" and json.loads(t)["previous_scene"] == "custom:ciao-time", t)
+    check("led_use takes a saved scene by name", not invoke("led_use", scene="ciao-time")[0] and scenes()["matrix"]["scene"] == "custom:ciao-time")
+    check("led_use refuses an unknown scene", invoke("led_use", scene="fireworks")[0])
+    e, t = invoke("led_matrix", enabled=False, brightness=9)
+    check("led_matrix turns it off and caps the brightness", not e and json.loads(t)["enabled"] is False and json.loads(t)["brightness"] == 7, t)
+    check("led_matrix needs something to change", invoke("led_matrix")[0])
+
+def backups():
+    def call(intent, **k):
+        e, t = invoke(intent, **k)
+        return e, (json.loads(t) if not e else t)
+    def idle():
+        end = time.time() + 60
+        while time.time() < end:
+            e, st = call("backups_status")
+            if not e and st["state"] not in ("running", "restoring"):
+                return st
+            time.sleep(0.5)
+        return st
+    tool_mode("autopilot")
+    e, st = call("backups_status")
+    check("backups_status says there is no destination yet", not e and st["configured"] is False, st)
+    check("backing up with no destination is refused with the reason", invoke("backups_back_up_now")[0])
+    e, ds = call("backups_destinations")
+    check("backups_destinations answers", not e and isinstance(ds, list), ds)
+    check("a destination kind other than disk or folder is refused", invoke("backups_set_destination", kind="cloud", target=bkdest)[0])
+    e, r = call("backups_set_destination", kind="folder", target=bkdest, name="Test drive")
+    check("backups_set_destination picks the folder", not e and call("backups_status")[1]["destination"] == "Test drive", (r, open(home + "/daemon.log").read()[-400:]))
+    check("it says the first backup started on its own", not e and "first one" in r.get("note", ""), (r.get("snapshots"), r.get("note")))
+    def count(n):
+        end = time.time() + 60
+        while time.time() < end:
+            e, sn = call("backups_list")
+            if not e and len(sn) >= n and idle():
+                return e, sn
+            time.sleep(0.5)
+        return call("backups_list")
+    st = idle()
+    e, snaps = count(1)
+    check("the backup finishes and is listed", not e and len(snaps) == 1 and snaps[0]["files"] >= 1 and "when" in snaps[0], (snaps, st.get("state"), st.get("last_error"), open(home + "/daemon.log").read()[-400:]))
+    first = snaps[0]["id"] if snaps else ""
+    open(home + "/Documents/note.txt", "w").write("second draft\n")
+    time.sleep(1.1)
+    e, r = call("backups_back_up_now")
+    check("backups_back_up_now starts a backup", not e and not r.get("already_running"), r)
+    e, snaps = count(2)
+    check("a second backup is kept", not e and len(snaps) == 2, snaps)
+    e, v = call("backups_versions", path="~/Documents/note.txt")
+    check("backups_versions finds both versions of the file", not e and len(v) == 2, v)
+    e, ls = call("backups_browse", path=home + "/Documents")
+    check("backups_browse lists the folder as it was", not e and [x["name"] for x in ls] == ["note.txt"], ls)
+    check("backups_browse refuses an unknown backup", invoke("backups_browse", snapshot="nope")[0])
+    e, r = call("backups_restore", snapshot=first, paths=["Documents/note.txt"], if_exists="replace")
+    check("backups_restore with replace brings the old version back in place", not e and open(home + "/Documents/note.txt").read() == "first draft\n", (r, open(home + "/Documents/note.txt").read()))
+    e, r = call("backups_restore", paths=["Documents/note.txt"])
+    copies = sorted(os.listdir(home + "/Documents"))
+    check("backups_restore keeps both by default", not e and len(copies) == 2 and open(home + "/Documents/note.txt").read() == "first draft\n", (r, copies))
+    check("backups_restore needs paths", invoke("backups_restore", paths=[])[0])
+    check("backups_restore refuses a bad conflict choice", invoke("backups_restore", paths=["Documents/note.txt"], if_exists="merge")[0])
+    e, r = call("backups_verify")
+    check("backups_verify checks the latest backup", not e and r.get("snapshot") == snaps[-1]["id"], r)
+    check("backups_cancel with nothing running is refused", invoke("backups_cancel")[0])
+    check("backups_delete refuses latest instead of an id", invoke("backups_delete", snapshot="latest")[0])
+    e, left = call("backups_delete", snapshot=first)
+    check("backups_delete removes that backup only", not e and [x["id"] for x in left] == [snaps[-1]["id"]], left)
+
 def tool_mode(m):
     subprocess.run([BIN + "/sinty-agent", "mode", m], capture_output=True, timeout=10)
 
-{"dev.sinty.notes": notes, "dev.sinty.tasks": tasks, "dev.sinty.camera": camera, "dev.sinty.files": files, "dev.sinty.edit": edit, "dev.sinty.browser": browser, "dev.sinty.write": write, "dev.sinty.calendar": calendar, "dev.sinty.passwords": passwords, "dev.sinty.phone": phone}[APP]()
+{"dev.sinty.notes": notes, "dev.sinty.tasks": tasks, "dev.sinty.camera": camera, "dev.sinty.files": files, "dev.sinty.edit": edit, "dev.sinty.browser": browser, "dev.sinty.write": write, "dev.sinty.calendar": calendar, "dev.sinty.passwords": passwords, "dev.sinty.phone": phone, "dev.sinty.ledstudio": ledstudio, "dev.sinty.backups": backups}[APP]()
 check("context", not tool("app_context", app=APP)[0])
 check("unknown intent fails", invoke("nope")[0])
 tool_mode("plan")
-w = {"dev.sinty.notes": "note_create", "dev.sinty.tasks": "task_add", "dev.sinty.files": "files_mkdir", "dev.sinty.edit": "edit_insert", "dev.sinty.browser": "browser_open", "dev.sinty.write": "write_type", "dev.sinty.calendar": "calendar_add", "dev.sinty.phone": "phone_dial"}.get(APP)
+w = {"dev.sinty.notes": "note_create", "dev.sinty.tasks": "task_add", "dev.sinty.files": "files_mkdir", "dev.sinty.edit": "edit_insert", "dev.sinty.browser": "browser_open", "dev.sinty.write": "write_type", "dev.sinty.calendar": "calendar_add", "dev.sinty.phone": "phone_dial", "dev.sinty.ledstudio": "led_show_text", "dev.sinty.backups": "backups_back_up_now"}.get(APP)
 check("plan refuses writes", w is None or invoke(w, title="x", text="x", path="/nonexistent/x", number="+39 333 1234567")[0])
 try:
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
@@ -237,7 +345,7 @@ try:
     check("stranger refused", False)
 except GLib.Error as x:
     check("stranger refused", "AccessDenied" in x.message or "only the system agent" in x.message, x.message)
-for p in (a, d, b) + ((mm,) if APP == "dev.sinty.phone" else ()):
+for p in (a, d, b) + ((mm,) if APP == "dev.sinty.phone" else ()) + ((bk,) if APP == "dev.sinty.backups" else ()):
     p.terminate()
 print("app=%d" % len(fails))
 sys.exit(1 if fails else 0)

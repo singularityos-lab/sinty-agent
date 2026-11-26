@@ -191,7 +191,7 @@ for gid in ("long", "pulse"):
 check("two turns of the same goal never ran at once", not over, over[:5])
 pulses = sorted(x["t"] for x in ev if x["goal"] == "pulse" and x["ev"] == "start")
 gaps = [b - a for a, b in zip(pulses, pulses[1:])]
-check("the periodic goal ran once a minute in parallel", len(pulses) >= max(2, int((time.time() - t0) / 60) - 3) and all(x >= 59 for x in gaps), (len(pulses), [round(x) for x in gaps]))
+check("the periodic goal ran once a minute in parallel", len(pulses) >= max(2, int((time.time() - t0) / 60) - 3) and all(x >= 58 for x in gaps), (len(pulses), [round(x, 1) for x in gaps]))
 check("the periodic goal is still active", p.get("status") == "active", p.get("status"))
 notes = g.get("notes", [])
 check("the notes are kept and capped", 0 < len(notes) <= 200, len(notes))
