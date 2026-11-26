@@ -1709,6 +1709,7 @@ fn onMethod(_: ?*c.GDBusConnection, sender: [*c]const u8, _: [*c]const u8, _: [*
         mode = wanted;
     } else if (std.mem.eql(u8, m, "Stop")) {
         stopped = true;
+        haltJobs(nowSec());
         c.g_cond_broadcast(&changed);
     } else if (std.mem.eql(u8, m, "Resume")) {
         stopped = false;
@@ -1747,7 +1748,8 @@ var tasks_path: [:0]const u8 = "";
 var task_state_path: [:0]const u8 = "";
 var plans_path: [:0]const u8 = "";
 var goals_path: [:0]const u8 = "";
-var running: std.StringHashMapUnmanaged(void) = .empty;
+var running: std.StringHashMapUnmanaged(*Job) = .empty;
+var job_limit: i64 = 3 * 3600;
 var resumed: std.StringHashMapUnmanaged(void) = .empty;
 var monitors: std.ArrayList(*c.GFileMonitor) = .empty;
 var monitored_stamp: i64 = -1;
@@ -2032,7 +2034,7 @@ fn goalNotify(a: std.mem.Allocator, g: Goal, head: []const u8) void {
     _ = notify(.{ .object = note });
 }
 
-fn goalTurnDone(id: []const u8, ok: bool, said: []const u8) void {
+fn goalTurnDone(id: []const u8, ok: bool, counts: bool, said: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2043,7 +2045,7 @@ fn goalTurnDone(id: []const u8, ok: bool, said: []const u8) void {
         if (!std.mem.eql(u8, g.id, id)) continue;
         g.last_end = nowSec();
         g.last_said = said[0..@min(said.len, 1500)];
-        g.failures = if (ok) 0 else g.failures + 1;
+        g.failures = if (ok) 0 else if (counts) g.failures + 1 else g.failures;
         if (g.failures >= GOAL_FAILURES_MAX and std.mem.eql(u8, g.status, "active")) {
             g.status = "paused";
             g.result = std.fmt.allocPrint(a, "paused after {d} turns in a row that failed; the last said: {s}", .{ g.failures, g.last_said }) catch "paused after repeated failures";
@@ -2052,6 +2054,23 @@ fn goalTurnDone(id: []const u8, ok: bool, said: []const u8) void {
         _ = saveGoals(a, list);
         return;
     }
+}
+
+fn goalsRecover() void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    c.g_mutex_lock(&goal_lock);
+    defer c.g_mutex_unlock(&goal_lock);
+    const list = loadGoals(a);
+    var dirty = false;
+    for (list) |*g| {
+        if (!std.mem.eql(u8, g.status, "active") or g.turns == 0 or g.last_end >= g.last_start) continue;
+        g.last_end = nowSec();
+        g.last_said = "the turn was cut short when the agent stopped";
+        dirty = true;
+    }
+    if (dirty) _ = saveGoals(a, list);
 }
 
 fn goalFind(list: []Goal, id: []const u8) ?*Goal {
@@ -2153,11 +2172,29 @@ test "until reads local dates" {
     try std.testing.expect(parseLocal("tomorrow at six") == null);
 }
 
-const Job = struct { id: []u8, title: []u8, prompt: []u8, goal: bool = false };
+const Halt = enum { none, user, overtime };
 
-fn finishJob(job: *Job, ok: bool, said: []const u8) void {
+const Job = struct { id: []u8, title: []u8, prompt: []u8, goal: bool = false, pid: c.pid_t = 0, started: i64 = 0, halt: Halt = .none, signalled: i64 = 0 };
+
+fn haltJobs(now: i64) void {
+    var it = running.valueIterator();
+    while (it.next()) |j| {
+        const job = j.*;
+        if (job.pid <= 0) continue;
+        if (job.halt == .none) {
+            if (!stopped and now - job.started < job_limit) continue;
+            job.halt = if (stopped) .user else .overtime;
+            job.signalled = now;
+            _ = c.kill(-job.pid, c.SIGTERM);
+        } else if (now - job.signalled >= 10) {
+            _ = c.kill(-job.pid, c.SIGKILL);
+        }
+    }
+}
+
+fn finishJob(job: *Job, ok: bool, counts: bool, said: []const u8) void {
     if (job.goal) {
-        goalTurnDone(job.id["goal-".len..], ok, said);
+        goalTurnDone(job.id["goal-".len..], ok, counts, said);
         c.g_mutex_lock(&lock);
         _ = running.remove(job.id);
         c.g_mutex_unlock(&lock);
@@ -2184,6 +2221,18 @@ fn finishJob(job: *Job, ok: bool, said: []const u8) void {
     c.g_mutex_unlock(&lock);
 }
 
+fn childSetup(_: c.gpointer) callconv(.c) void {
+    _ = c.setpgid(0, 0);
+    _ = c.prctl(c.PR_SET_PDEATHSIG, @as(c_ulong, c.SIGTERM));
+}
+
+fn bytesText(b: ?*c.GBytes) []const u8 {
+    const bytes = b orelse return "";
+    var n: usize = 0;
+    const p = c.g_bytes_get_data(bytes, &n) orelse return "";
+    return @as([*]const u8, @ptrCast(p))[0..n];
+}
+
 fn runJob(job: *Job) void {
     const a = std.heap.c_allocator;
     const label = std.fmt.allocPrint(a, "Background task {s}", .{job.title}) catch "Background task";
@@ -2203,18 +2252,49 @@ fn runJob(job: *Job) void {
         @memcpy(env_token[0..32], &token);
         token_ok = true;
     }
-    const conv = std.fmt.allocPrintSentinel(a, "task-{s}", .{job.id}, 0) catch return finishJob(job, false, "");
-    const prompt = std.fmt.allocPrintSentinel(a, "{s}{s}", .{ job.prompt, if (job.goal) "" else BG_NOTE }, 0) catch return finishJob(job, false, "");
+    const conv = std.fmt.allocPrintSentinel(a, "task-{s}", .{job.id}, 0) catch return finishJob(job, false, true, "");
+    const prompt = std.fmt.allocPrintSentinel(a, "{s}{s}", .{ job.prompt, if (job.goal) "" else BG_NOTE }, 0) catch return finishJob(job, false, true, "");
     var env = c.g_get_environ();
     if (token_ok) env = c.g_environ_setenv(env, "SINTY_AGENT_TOKEN", @ptrCast(&env_token), 1);
     const argv = if (job.goal) [_:null]?[*:0]const u8{ "sinty", "ask", prompt.ptr, null, null } else [_:null]?[*:0]const u8{ "sinty", "ask", "--conversation", conv.ptr, prompt.ptr };
-    var out: [*c]u8 = null;
-    var errs: [*c]u8 = null;
-    var st: c_int = 1;
-    const spawned = c.g_spawn_sync(null, @ptrCast(@constCast(&argv)), env, c.G_SPAWN_SEARCH_PATH, null, null, &out, &errs, &st, null) != 0;
-    const ok = spawned and c.g_spawn_check_wait_status(st, null) != 0;
-    const raw: []const u8 = if (ok and out != null) std.mem.span(out) else if (errs != null) std.mem.span(errs) else "";
-    finishJob(job, ok, std.mem.trim(u8, raw, " \r\n"));
+    const launcher = c.g_subprocess_launcher_new(c.G_SUBPROCESS_FLAGS_STDOUT_PIPE | c.G_SUBPROCESS_FLAGS_STDERR_PIPE);
+    defer c.g_object_unref(launcher);
+    c.g_subprocess_launcher_set_environ(launcher, env);
+    c.g_strfreev(env);
+    c.g_subprocess_launcher_set_child_setup(launcher, childSetup, null, null);
+    const proc = c.g_subprocess_launcher_spawnv(launcher, @ptrCast(@constCast(&argv)), null) orelse return finishJob(job, false, true, "the agent could not start");
+    defer c.g_object_unref(proc);
+    const ident = c.g_subprocess_get_identifier(proc);
+    c.g_mutex_lock(&lock);
+    job.pid = if (ident != null) std.fmt.parseInt(c.pid_t, std.mem.span(ident), 10) catch 0 else 0;
+    job.started = nowSec();
+    if (stopped) haltJobs(job.started);
+    c.g_mutex_unlock(&lock);
+    var out: ?*c.GBytes = null;
+    var errs: ?*c.GBytes = null;
+    const done = c.g_subprocess_communicate(proc, null, null, &out, &errs, null) != 0;
+    defer if (out) |b| c.g_bytes_unref(b);
+    defer if (errs) |b| c.g_bytes_unref(b);
+    c.g_mutex_lock(&lock);
+    const halt = job.halt;
+    job.pid = 0;
+    c.g_mutex_unlock(&lock);
+    switch (halt) {
+        .user => return finishJob(job, false, false, "the user stopped this turn"),
+        .overtime => return finishJob(job, false, true, std.fmt.allocPrint(a, "the turn ran for more than {d} minutes and was stopped", .{@divTrunc(job_limit, 60)}) catch "the turn ran too long and was stopped"),
+        .none => {},
+    }
+    const ok = done and c.g_subprocess_get_successful(proc) != 0;
+    const raw = if (ok) bytesText(out) else if (bytesText(errs).len > 0) bytesText(errs) else bytesText(out);
+    finishJob(job, ok, true, std.mem.trim(u8, raw, " \r\n"));
+}
+
+fn dropJob(job: *Job) void {
+    const a = std.heap.c_allocator;
+    if (job.prompt.ptr != job.id.ptr) a.free(job.prompt);
+    if (job.title.ptr != job.id.ptr) a.free(job.title);
+    a.free(job.id);
+    a.destroy(job);
 }
 
 fn launch(id: []const u8, title: []const u8, prompt: []const u8) void {
@@ -2223,20 +2303,25 @@ fn launch(id: []const u8, title: []const u8, prompt: []const u8) void {
 
 fn launchJob(id: []const u8, title: []const u8, prompt: []const u8, goal: bool) void {
     const a = std.heap.c_allocator;
+    const job = a.create(Job) catch return;
+    const key = a.dupe(u8, id) catch return;
+    job.* = .{ .id = key, .title = a.dupe(u8, title) catch key, .prompt = a.dupe(u8, prompt) catch key, .goal = goal };
     c.g_mutex_lock(&lock);
     if (running.contains(id) or stopped) {
         c.g_mutex_unlock(&lock);
-        return;
+        return dropJob(job);
     }
-    const key = a.dupe(u8, id) catch {
+    running.put(a, key, job) catch {
+        c.g_mutex_unlock(&lock);
+        return dropJob(job);
+    };
+    c.g_mutex_unlock(&lock);
+    const t = std.Thread.spawn(.{}, runJob, .{job}) catch {
+        c.g_mutex_lock(&lock);
+        _ = running.remove(key);
         c.g_mutex_unlock(&lock);
         return;
     };
-    running.put(a, key, {}) catch {};
-    c.g_mutex_unlock(&lock);
-    const job = a.create(Job) catch return;
-    job.* = .{ .id = key, .title = a.dupe(u8, title) catch key, .prompt = a.dupe(u8, prompt) catch key, .goal = goal };
-    const t = std.Thread.spawn(.{}, runJob, .{job}) catch return;
     t.detach();
 }
 
@@ -2295,6 +2380,9 @@ fn tick(_: c.gpointer) callconv(.c) c.gboolean {
     const a = arena.allocator();
     const list = loadTasks(a);
     watchTasks(a, list);
+    c.g_mutex_lock(&lock);
+    haltJobs(nowSec());
+    c.g_mutex_unlock(&lock);
     goalsTick(a, nowSec());
     c.g_mutex_lock(&lock);
     const on = background and !stopped;
@@ -2325,6 +2413,8 @@ fn startBackground(a: std.mem.Allocator, sdir: []const u8) void {
     task_state_path = std.fmt.allocPrintSentinel(a, "{s}/tasks-state.json", .{sdir}, 0) catch return;
     plans_path = std.fmt.allocPrintSentinel(a, "{s}/plans.json", .{sdir}, 0) catch return;
     goals_path = std.fmt.allocPrintSentinel(a, "{s}/goals.json", .{sdir}, 0) catch return;
+    goalsRecover();
+    if (c.g_getenv("SINTY_AGENT_JOB_LIMIT")) |v| job_limit = std.fmt.parseInt(i64, std.mem.span(v), 10) catch job_limit;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     watchTasks(arena.allocator(), loadTasks(arena.allocator()));
