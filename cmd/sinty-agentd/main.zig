@@ -46,6 +46,7 @@ const XML =
     \\    <signal name="ConfirmClosed"><arg name="id" type="u"/></signal>
     \\    <signal name="RemoteChanged"><arg name="device" type="s"/></signal>
     \\    <signal name="Working"><arg name="who" type="s"/><arg name="tool" type="s"/></signal>
+    \\    <signal name="Step"><arg name="who" type="s"/><arg name="tool" type="s"/><arg name="subject" type="s"/></signal>
     \\    <signal name="PointerAt"><arg name="x" type="i"/><arg name="y" type="i"/><arg name="who" type="s"/></signal>
     \\    <signal name="ChangeRecorded"><arg name="id" type="u"/><arg name="app" type="s"/><arg name="summary" type="s"/></signal>
     \\    <signal name="IntentDone"><arg name="app" type="s"/><arg name="intent" type="s"/><arg name="args" type="s"/><arg name="result" type="s"/></signal>
@@ -173,6 +174,24 @@ fn confirmOpen() bool {
     c.g_mutex_lock(&lock);
     defer c.g_mutex_unlock(&lock);
     return waiting != 0;
+}
+
+const STEP_KEYS = [_][]const u8{ "query", "url", "uri", "app", "title", "page", "key", "schema", "action", "name", "output" };
+const STEP_QUIET = [_][]const u8{ "keyboard", "clipboard_set", "clipboard_get", "shell_run", "host_run", "dbus_call", "ui_act", "pointer" };
+
+fn stepSubject(a: std.mem.Allocator, name: []const u8, args: std.json.Value) [:0]const u8 {
+    for (STEP_QUIET) |q| {
+        if (std.mem.eql(u8, q, name)) return "";
+    }
+    if (args != .object) return "";
+    for (STEP_KEYS) |k| {
+        const v = args.object.get(k) orelse continue;
+        if (v != .string or v.string.len == 0) continue;
+        var end = @min(v.string.len, 120);
+        while (end < v.string.len and end > 0 and (v.string[end] & 0xC0) == 0x80) end -= 1;
+        return a.dupeZ(u8, v.string[0..end]) catch "";
+    }
+    return "";
 }
 
 fn str(args: std.json.Value, key: []const u8) ?[:0]const u8 {
@@ -1293,10 +1312,11 @@ fn call(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8, args: std.json.
             if (escalates(cmd)) return fail("Sinty AI never asks for administrator rights; run this yourself if it is really needed");
         }
     }
-    if (!harmless(name)) {
+    {
         const wz = a.dupeZ(u8, session.peer) catch "";
         const tz0 = a.dupeZ(u8, name) catch "";
-        emit("Working", c.g_variant_new("(ss)", wz.ptr, tz0.ptr).?);
+        if (!harmless(name)) emit("Working", c.g_variant_new("(ss)", wz.ptr, tz0.ptr).?);
+        emit("Step", c.g_variant_new("(sss)", wz.ptr, tz0.ptr, stepSubject(a, name, args).ptr).?);
     }
     c.g_mutex_lock(&lock);
     const verdict = if (session.kind == .trusted)

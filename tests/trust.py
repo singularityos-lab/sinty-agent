@@ -43,6 +43,9 @@ def pump(want):
     end = time.time() + 8
     while len(asks) < want and time.time() < end:
         ctx.iteration(False); time.sleep(0.02)
+steps = []
+bus.signal_subscribe("dev.sinty.Agent", "dev.sinty.Agent1", "Step", None, None, Gio.DBusSignalFlags.NONE,
+                     lambda _c, _s, _p, _i, _n, params, _u: steps.append(params.unpack()[1:]), None)
 check("harmless runs", not tool("agent_status")[0])
 def answer(fn, want):
     def run():
@@ -76,6 +79,17 @@ fh.write("token " + token + "\n"); fh.flush()
 before = len(asks)
 e, tx = tool("settings_get", schema="nope.schema")
 check("a token session runs in autopilot without asking", len(asks) == before and "no such schema" in tx, tx)
+while ctx.iteration(False):
+    pass
+steps.clear()
+tool("app_intents", app="dev.sinty.write")
+tool("keyboard", text="my secret password")
+end = time.time() + 5
+while len(steps) < 2 and time.time() < end:
+    ctx.iteration(False); time.sleep(0.02)
+check("every tool call announces a step", [t for t, _ in steps] == ["app_intents", "keyboard"], steps)
+check("a step names what the tool works on", ("app_intents", "dev.sinty.write") in steps, steps)
+check("typed text never leaves in a step", ("keyboard", "") in steps and not any("secret" in x for _, x in steps), steps)
 s3 = socket.socket(socket.AF_UNIX); s3.settimeout(30); s3.connect(os.environ["XDG_RUNTIME_DIR"] + "/sinty-agent/mcp.sock")
 fh = s3.makefile("rw")
 fh.write("token " + "0" * 32 + "\n"); fh.flush()
