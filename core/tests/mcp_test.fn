@@ -1,0 +1,85 @@
+package sinty.agent
+
+import std.text
+
+fn echo(tool String, arguments String) Outcome {
+    discard arguments
+    Done(tool)
+}
+
+fn answer(line String) String {
+    match HandleLine(line, echo) {
+        Some(value): value
+        None: "NONE"
+    }
+}
+
+test "initialize answers the version of the client" {
+    const read = answer(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"," +
+        "\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+    )
+    expect(text.Contains(read, "2024-11-05"))
+}
+
+test "notifications get no answer" {
+    expect(
+        answer(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        ) ==
+        "NONE"
+    )
+}
+
+test "a tool outside the catalog is refused" {
+    const read = answer(
+        "{\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"rm\"}}"
+    )
+    expect(text.Contains(read, "unknown tool"))
+}
+
+test "a known tool reaches the host" {
+    const read = answer(
+        "{\"id\":\"x\",\"method\":\"tools/call\",\"params\":" +
+        "{\"name\":\"app_open\",\"arguments\":{\"app\":\"a\"}}}"
+    )
+    expect(text.Contains(read, "\"id\":\"x\""))
+    expect(text.Contains(read, "app_open"))
+}
+
+test "garbage is a parse error" {
+    expect(text.Contains(answer("{nope"), "-32700"))
+}
+
+test "every schema is valid json" {
+    const decoder = ReadDocument(ListJson()) else {
+        expect(false)
+        return
+    }
+    const list = Member(decoder, decoder.Root(), "tools") else {
+        expect(false)
+        return
+    }
+    var items = decoder.Items(list)
+    var count = 0
+    while items.Next(decoder) {
+        count += 1
+    }
+    expect(count == Catalog().Len())
+}
+
+test "find knows only the catalog" {
+    match FindTool("app_open") {
+        Ok(_): expect(true)
+        Err(_): expect(false)
+    }
+    match FindTool("rm") {
+        Ok(_): expect(false)
+        Err(_): expect(true)
+    }
+}
+
+test "a quote escapes as the reference does" {
+    expect(Quote("a\"b\\c\n\0") == "\"a\\\"b\\\\c\\n\\u0000\"")
+    expect(Quote("caffè") == "\"caffè\"")
+}

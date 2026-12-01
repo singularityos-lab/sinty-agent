@@ -1,0 +1,126 @@
+package sinty.agent
+
+// How much the agent may do without asking.
+enum Mode {
+    // Reads only.
+    Plan
+    // Runs what can be undone and asks for the rest.
+    Ask
+    // Asks for what cannot be undone only after reading outside content.
+    Auto
+    // Never asks.
+    Autopilot
+}
+
+// Reads a mode by its name.
+fn ParseMode(name String) Option<Mode> {
+    if name == "plan" return .Some(.Plan)
+    if name == "ask" return .Some(.Ask)
+    if name == "auto" return .Some(.Auto)
+    if name == "autopilot" return .Some(.Autopilot)
+    .None
+}
+
+// Returns the name of a mode.
+fn ModeName(mode Mode) String {
+    match mode {
+        Plan: "plan"
+        Ask: "ask"
+        Auto: "auto"
+        Autopilot: "autopilot"
+    }
+}
+
+// Orders the modes from the most careful, plan, to autopilot.
+fn Rank(mode Mode) i32 {
+    match mode {
+        Plan: 0
+        Ask: 1
+        Auto: 2
+        Autopilot: 3
+    }
+}
+
+// Reads the mode of the configuration file. A configuration never starts
+// in autopilot: it starts in auto.
+fn ModeFromConfig(document String) Option<Mode> {
+    const read = TextField(document, "mode") else {
+        return .None
+    }
+    match ParseMode(read) {
+        Some(mode): .Some(fromConfig(mode))
+        None: .None
+    }
+}
+
+fn fromConfig(mode Mode) Mode {
+    if Rank(mode) == Rank(.Autopilot) return .Auto
+    mode
+}
+
+// What a tool call can change.
+enum Risk {
+    // Nothing: it only reads.
+    Read
+    // Something that can be put back.
+    Undoable
+    // Something that cannot be put back.
+    Irreversible
+}
+
+// Reads a risk by its name; an unknown one counts as irreversible.
+fn ParseRisk(name String) Risk {
+    if name == "read" return .Read
+    if name == "undoable" return .Undoable
+    .Irreversible
+}
+
+// Returns the name of a risk.
+fn RiskName(risk Risk) String {
+    match risk {
+        Read: "read"
+        Undoable: "undoable"
+        Irreversible: "irreversible"
+    }
+}
+
+fn riskRank(risk Risk) i32 {
+    match risk {
+        Read: 0
+        Undoable: 1
+        Irreversible: 2
+    }
+}
+
+// What happens to a tool call.
+enum Verdict {
+    // It runs.
+    Run
+    // The user is asked first.
+    Confirm
+    // It is refused.
+    Refuse
+}
+
+// Decides a call of the session the agent belongs to. `tainted` tells that
+// the session read content from outside since the user last spoke.
+fn Decide(mode Mode, risk Risk, tainted bool, stopped bool) Verdict {
+    if stopped return .Refuse
+    const reads = riskRank(risk) == 0
+    const irreversible = riskRank(risk) == 2
+    match mode {
+        Plan: .Run if reads else .Refuse
+        Ask: .Confirm if irreversible else .Run
+        Auto: .Confirm if irreversible && tainted else .Run
+        Autopilot: .Run
+    }
+}
+
+// Decides a call of a program the agent does not trust: it is always asked
+// for, unless the tool is harmless, whatever the mode.
+fn DecideOutsider(mode Mode, risk Risk, harmless bool, stopped bool) Verdict {
+    if stopped return .Refuse
+    if harmless return .Run
+    if Rank(mode) == 0 && riskRank(risk) != 0 return .Refuse
+    .Confirm
+}

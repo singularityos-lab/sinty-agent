@@ -1,0 +1,193 @@
+package sinty.agent
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn shells() String {
+    "/usr/bin/singularity-desktop:/usr/local/bin/singularity-desktop:" +
+        "/opt/local/bin/singularity-desktop"
+}
+
+fn remotes() String {
+    "/usr/libexec/singularity-nearby:/usr/local/libexec/singularity-nearby:" +
+        "/opt/local/libexec/singularity-nearby"
+}
+
+fn compatRoot() String {
+    "/compat/linux"
+}
+
+fn tainting() String {
+    "|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|GTK_MODULES|GTK_PATH" +
+        "|GIO_EXTRA_MODULES|GI_TYPELIB_PATH|G_DEBUG|"
+}
+
+fn pathLists() String {
+    "|LD_LIBRARY_PATH|GI_TYPELIB_PATH|"
+}
+
+fn environmentLimit() u64 {
+    1048576
+}
+
+// Returns the program a process runs, read from /proc, or `unknown`.
+fn ExeOf(process i32) String {
+    if process <= 0 return "unknown"
+    match linux.ReadLink("/proc/" + format.I32(process) + "/exe") {
+        Ok(target): target
+        Err(_): "unknown"
+    }
+}
+
+// Returns a program path as seen from the system root: a program run in
+// the Linux compatibility root loses that root.
+fn Canonical(program String) String {
+    const root = compatRoot() + "/"
+    if !text.StartsWith(program, root) return text.Copy(program)
+    texts.Slice(program, text.ByteLen(compatRoot()), text.ByteLen(program))
+}
+
+fn systemPaths(value String) bool {
+    const parts = texts.Split(value, 58)
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        const system = text.StartsWith(part, "/usr/") ||
+            text.StartsWith(part, "/opt/local/")
+        if !system || text.Contains(part, "..") return false
+        index += 1
+    }
+    true
+}
+
+fn byteOf(data bytes.Bytes, at u64) u64 {
+    match data.At(at) {
+        Ok(value): value
+        Err(_): 0
+    }
+}
+
+fn textOf(data bytes.Bytes, start u64, end u64) Result<String, String> {
+    const part = data.Slice(start, end) else {
+        return .Err("out of range")
+    }
+    match part.Text() {
+        Ok(written): .Ok(written)
+        Err(_): .Err("not UTF-8")
+    }
+}
+
+fn entryIsClean(data bytes.Bytes, start u64, end u64) bool {
+    var equals = start
+    while equals < end && byteOf(data, equals) != 61 {
+        equals += 1
+    }
+    if equals == end return true
+    const key = textOf(data, start, equals) else {
+        return true
+    }
+    if !text.Contains(tainting(), "|" + key + "|") return true
+    if !text.Contains(pathLists(), "|" + key + "|") return false
+    match textOf(data, equals + 1, end) {
+        Ok(value): systemPaths(value)
+        Err(_): false
+    }
+}
+
+// Reports whether an environment, NUL-separated as /proc keeps it, loads
+// nothing from outside the system: no preloaded library, audit module,
+// GTK or GIO module, and library or typelib paths only under /usr or
+// /opt/local.
+fn EnvironmentIsClean(environment bytes.Bytes) bool {
+    const size = environment.Len() else {
+        return false
+    }
+    var start u64 = 0
+    var at u64 = 0
+    while at <= size {
+        if at == size || byteOf(environment, at) == 0 {
+            if !entryIsClean(environment, start, at) return false
+            start = at + 1
+        }
+        at += 1
+    }
+    true
+}
+
+fn readEnvironment(process i32) Result<own bytes.Bytes, String> {
+    const path = "/proc/" + format.I32(process) + "/environ"
+    const descriptor = linux.OpenToRead(path) else {
+        return .Err("cannot open " + path)
+    }
+    const made = bytes.NewBuilder(environmentLimit()) else {
+        linux.CloseDescriptor(descriptor)
+        return .Err("out of memory")
+    }
+    var gathered = made
+    var total u64 = 0
+    while total < environmentLimit() {
+        const room = environmentLimit() - total
+        const chunk = linux.ReadSome(descriptor, room) else {
+            linux.CloseDescriptor(descriptor)
+            return .Err("cannot read " + path)
+        }
+        const length = chunk.Len() else {
+            break
+        }
+        if length == 0 break
+        gathered.Write(chunk) else {
+            break
+        }
+        total += length
+    }
+    linux.CloseDescriptor(descriptor)
+    match gathered.Finish() {
+        Ok(data): .Ok(data)
+        Err(_): .Err("out of memory")
+    }
+}
+
+fn cleanEnvironment(process i32) bool {
+    match readEnvironment(process) {
+        Ok(environment): EnvironmentIsClean(environment)
+        Err(_): false
+    }
+}
+
+// Reports whether the program file is owned by root, not writable by group
+// or others, and the very file the process runs.
+fn sameRootOwnedFile(process i32, program String) bool {
+    const status = linux.Status(program) else {
+        return false
+    }
+    const owner = linux.Owner(program) else {
+        return false
+    }
+    const safe = owner.User == 0 && (status.Mode & 18) == 0
+    const running = "/proc/" + format.I32(process) + "/exe"
+    safe && linux.SameFile(program, running)
+}
+
+fn listed(process i32, programs String, extra String) bool {
+    if process <= 0 return false
+    const program = Canonical(ExeOf(process))
+    if extra != "" && texts.Split(extra, 58).Contains(program) return true
+    if !texts.Split(programs, 58).Contains(program) return false
+    sameRootOwnedFile(process, program) && cleanEnvironment(process)
+}
+
+// Reports whether a process is the desktop shell, installed by the system
+// and started with a clean environment. `extra` lists, separated by `:`,
+// more programs to trust as they are; only test builds name any.
+fn Trusted(process i32, extra String) bool {
+    listed(process, shells(), extra)
+}
+
+// Reports whether a process is the nearby-devices service, on the same
+// terms as Trusted.
+fn Remote(process i32, extra String) bool {
+    listed(process, remotes(), extra)
+}

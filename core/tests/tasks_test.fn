@@ -1,0 +1,130 @@
+package sinty.agent
+
+
+fn blankJob() Job {
+    plain($trigger(.Login))
+}
+
+fn plain($fired Trigger) Job {
+    Job { Id = "a" Title = "a" Prompt = "p" Trigger = fired Enabled = true }
+}
+
+fn everyHalfHour() Trigger {
+    var fired = trigger(.Every)
+    fired.Minutes = 30
+    fired
+}
+
+fn quarterPastEight() Trigger {
+    var fired = trigger(.At)
+    fired.Hour = 8
+    fired.Minute = 15
+    fired
+}
+
+test "a job needs an id, a prompt and a valid trigger" {
+    var list = ParseAll(
+        "[{\"id\":\"mail\",\"prompt\":\"Sort new mail\"," +
+        "\"every_minutes\":30}," +
+        "{\"id\":\"brief\",\"prompt\":\"Morning brief\",\"at\":\"08:15\"}," +
+        "{\"id\":\"hello\",\"prompt\":\"Say hi\",\"event\":\"login\"," +
+        "\"enabled\":false}," +
+        "{\"id\":\"dl\",\"prompt\":\"File\",\"event\":\"files:~/Downloads\"}," +
+        "{\"id\":\"bad id\",\"prompt\":\"x\",\"every_minutes\":30}," +
+        "{\"id\":\"fast\",\"prompt\":\"x\",\"every_minutes\":1}," +
+        "{\"id\":\"late\",\"prompt\":\"x\",\"at\":\"25:00\"}," +
+        "{\"id\":\"empty\",\"prompt\":\"  \",\"event\":\"login\"}]"
+    )
+    expect(list.Len() == 4)
+    const mail = taskOrBlank(list.Dequeue())
+    expect(mail.Trigger.Minutes == 30)
+    const brief = taskOrBlank(list.Dequeue())
+    expect(brief.Trigger.Hour == 8 && brief.Trigger.Minute == 15)
+    const hello = taskOrBlank(list.Dequeue())
+    expect(!hello.Enabled)
+    const files = taskOrBlank(list.Dequeue())
+    expect(files.Trigger.Folder == "~/Downloads")
+    discard list
+}
+
+fn taskOrBlank(read Option<Job>) Job {
+    match read {
+        Some(job): CopyJob(job)
+        None: blankJob()
+    }
+}
+
+test "due follows the trigger" {
+    const every = plain($everyHalfHour())
+    expect(!Due(every, 1000, 0, 0, 1000))
+    expect(Due(every, 1000 + 1800, 0, 0, 1000))
+    expect(!Due(every, 5000, 0, 4000, 1000))
+    const at = plain($quarterPastEight())
+    expect(Due(at, 100000, 8 * 60 + 20, 0, 0))
+    expect(!Due(at, 100000, 8 * 60 + 20, 99000, 0))
+    expect(!Due(at, 100000, 7 * 60, 0, 0))
+    const login = plain($trigger(.Login))
+    expect(Due(login, 2000, 0, 500, 1000))
+    expect(!Due(login, 2000, 0, 1500, 1000))
+    var off = plain($trigger(.Login))
+    off.Enabled = false
+    expect(!Due(off, 2000, 0, 0, 1000))
+}
+
+test "a folder name means a folder in the home" {
+    expect(InHome("Inbox", "/home/u") == "/home/u/Inbox")
+    expect(InHome("home/Inbox", "/home/u") == "/home/u/Inbox")
+    expect(InHome("~/Inbox", "/home/u") == "/home/u/Inbox")
+    expect(InHome("~Inbox", "/home/u") == "/home/u/Inbox")
+    expect(InHome("~", "/home/u") == "/home/u")
+    expect(Expand("~/Downloads", "/home/u") == "/home/u/Downloads")
+    expect(InHome("home", "/home/u") == "/home/u")
+    expect(InHome("/etc", "/home/u") == "/etc")
+}
+
+fn nextOf(plan Plan) i32 {
+    match NextStep(plan) {
+        Ok(index): index
+        Err(_): -1
+    }
+}
+
+test "a plan resumes at its first open step" {
+    var plans = ParsePlans(
+        "[{\"id\":\"move\",\"title\":\"Move photos\",\"steps\":[{\"text\":" +
+        "\"list\",\"done\":true,\"result\":\"40\"},{\"text\":\"copy\"}," +
+        "{\"text\":\"check\"}]},{\"id\":\"old\",\"title\":\"x\"," +
+        "\"status\":\"done\",\"steps\":[{\"text\":\"a\"}]}]"
+    )
+    expect(plans.Len() == 2)
+    match plans.Dequeue() {
+        Some(read): {
+            var move = read
+            expect(nextOf(move) == 1)
+            move.Steps.Finish(1, "ok")
+            expect(nextOf(move) == 2)
+            expect(
+                PlanJson(move) ==
+                "{\"id\":\"move\",\"title\":\"Move photos\",\"status\":" +
+                "\"active\",\"steps\":[{\"text\":\"list\",\"done\":true," +
+                "\"result\":\"40\"},{\"text\":\"copy\",\"done\":true," +
+                "\"result\":\"ok\"},{\"text\":\"check\",\"done\":false," +
+                "\"result\":\"\"}]}"
+            )
+        }
+        None: expect(false)
+    }
+    match plans.Dequeue() {
+        Some(old): expect(nextOf(old) == -1)
+        None: expect(false)
+    }
+    discard plans
+}
+
+test "one broken plan spoils the file" {
+    var plans = ParsePlans(
+        "[{\"id\":\"a\",\"title\":\"x\",\"steps\":[]},{\"id\":\"b\"}]"
+    )
+    expect(plans.Len() == 0)
+    discard plans
+}

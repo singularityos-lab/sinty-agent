@@ -1,0 +1,461 @@
+package sinty.agent
+
+import gojson
+import std.collections
+import std.text
+import texts
+
+// When a task runs.
+enum TriggerKind {
+    // Every so many minutes.
+    Every
+    // Once a day at a time of day.
+    At
+    // At each login.
+    Login
+    // When files change in a folder.
+    Files
+}
+
+// When a task runs, with what the kind needs.
+struct Trigger {
+    // Holds the kind of trigger.
+    Kind TriggerKind
+    // Holds the minutes between runs of an Every trigger.
+    Minutes u32
+    // Holds the hour of an At trigger.
+    Hour u32
+    // Holds the minute of an At trigger.
+    Minute u32
+    // Holds the folder of a Files trigger, as written.
+    Folder String
+}
+
+// A task: a prompt the agent runs on its own when its trigger fires.
+struct Job {
+    // Holds the name of the task, letters, digits, dashes and underscores.
+    Id String
+    // Holds the title shown to the user, the id when none is given.
+    Title String
+    // Holds what the agent is asked.
+    Prompt String
+    // Holds when it runs.
+    Trigger Trigger
+    // Holds whether it runs at all.
+    Enabled bool
+}
+
+fn trigger(kind TriggerKind) Trigger {
+    Trigger { Kind = kind Minutes = 0 Hour = 0 Minute = 0 Folder = "" }
+}
+
+// Reports whether a task id has 1 to 64 letters, digits, `-` or `_`.
+fn ValidId(id String) bool {
+    const size = text.ByteLen(id)
+    if size == 0 || size > 64 return false
+    var at u64 = 0
+    while at < size {
+        if !idByte(texts.ByteAt(id, at)) return false
+        at += 1
+    }
+    true
+}
+
+fn idByte(code u64) bool {
+    if code >= 48 && code <= 57 return true
+    if code >= 65 && code <= 90 return true
+    if code >= 97 && code <= 122 return true
+    code == 45 || code == 95
+}
+
+fn textMember(
+    decoder gojson.Decoder,
+    object gojson.Value,
+    key String
+) Result<String, String> {
+    const value = Member(decoder, object, key) else problem {
+        return .Err(problem)
+    }
+    TextOf(decoder, value)
+}
+
+// Reads the trigger of a task object: `every_minutes` from 5 minutes to a
+// week, `at` as HH:MM, or `event` as `login` or `files:<folder>`.
+fn ParseTrigger(
+    decoder gojson.Decoder,
+    object gojson.Value
+) Result<Trigger, String> {
+    match Member(decoder, object, "every_minutes") {
+        Ok(value): {
+            return everyTrigger(decoder, value)
+        }
+        Err(_): {}
+    }
+    match textMember(decoder, object, "at") {
+        Ok(written): {
+            return atTrigger(written)
+        }
+        Err(_): {}
+    }
+    const event = textMember(decoder, object, "event") else problem {
+        return .Err(problem)
+    }
+    eventTrigger(event)
+}
+
+fn everyTrigger(
+    decoder gojson.Decoder,
+    value gojson.Value
+) Result<Trigger, String> {
+    const minutes = IntegerOf(decoder, value) else problem {
+        return .Err(problem)
+    }
+    if minutes < 5 || minutes > 7 * 24 * 60 return .Err("bad interval")
+    const narrow = u32.From(minutes) else {
+        return .Err("bad interval")
+    }
+    var made = trigger(.Every)
+    made.Minutes = narrow
+    .Ok(made)
+}
+
+fn twoDigits(written String, from u64) Result<u32, String> {
+    const first = texts.ByteAt(written, from)
+    const second = texts.ByteAt(written, from + 1)
+    if first < 48 || first > 57 || second < 48 || second > 57 {
+        return .Err("not a number")
+    }
+    const value = (first - 48) * 10 + second - 48
+    const narrow = u32.From(value) else {
+        return .Err("not a number")
+    }
+    .Ok(narrow)
+}
+
+fn atTrigger(written String) Result<Trigger, String> {
+    if text.ByteLen(written) != 5 || texts.ByteAt(written, 2) != 58 {
+        return .Err("bad time")
+    }
+    const hour = twoDigits(written, 0) else problem {
+        return .Err(problem)
+    }
+    const minute = twoDigits(written, 3) else problem {
+        return .Err(problem)
+    }
+    if hour > 23 || minute > 59 return .Err("bad time")
+    var made = trigger(.At)
+    made.Hour = hour
+    made.Minute = minute
+    .Ok(made)
+}
+
+fn eventTrigger(event String) Result<Trigger, String> {
+    if event == "login" return .Ok(trigger(.Login))
+    if !text.StartsWith(event, "files:") return .Err("unknown event")
+    const folder = texts.Slice(event, 6, text.ByteLen(event))
+    if folder == "" return .Err("no folder")
+    const first = texts.ByteAt(folder, 0)
+    if first != 47 && first != 126 return .Err("relative folder")
+    var made = trigger(.Files)
+    made.Folder = folder
+    .Ok(made)
+}
+
+// Reads one task; it needs a valid id, a prompt that is not blank and a
+// valid trigger.
+fn ParseTask(decoder gojson.Decoder, value gojson.Value) Result<Job, String> {
+    if !IsObject(decoder, value) return .Err("not an object")
+    const id = textMember(decoder, value, "id") else problem {
+        return .Err(problem)
+    }
+    if !ValidId(id) return .Err("bad id")
+    const prompt = textMember(decoder, value, "prompt") else problem {
+        return .Err(problem)
+    }
+    if trimBlank(prompt) == "" return .Err("blank prompt")
+    const fired = ParseTrigger(decoder, value) else problem {
+        return .Err(problem)
+    }
+    var title = text.Copy(id)
+    match textMember(decoder, value, "title") {
+        Ok(named): {
+            title = named
+        }
+        Err(_): {}
+    }
+    .Ok(Job {
+        Id = id
+        Title = title
+        Prompt = prompt
+        Trigger = fired
+        Enabled = enabledOf(decoder, value)
+    })
+}
+
+fn enabledOf(decoder gojson.Decoder, value gojson.Value) bool {
+    const state = Member(decoder, value, "enabled") else {
+        return true
+    }
+    match BoolOf(decoder, state) {
+        Ok(enabled): enabled
+        Err(_): true
+    }
+}
+
+// Returns a copy of a task to keep.
+fn CopyJob(job Job) Job {
+    Job {
+        Id = text.Copy(job.Id)
+        Title = text.Copy(job.Title)
+        Prompt = text.Copy(job.Prompt)
+        Trigger = Trigger {
+            Kind = job.Trigger.Kind
+            Minutes = job.Trigger.Minutes
+            Hour = job.Trigger.Hour
+            Minute = job.Trigger.Minute
+            Folder = text.Copy(job.Trigger.Folder)
+        }
+        Enabled = job.Enabled
+    }
+}
+
+// Reads every valid task of a task file: an array of tasks, or an object
+// whose `tasks` member is one. Tasks that are not valid are left out.
+fn ParseAll(document String) own collections.Queue<Job> {
+    var found = collections.NewQueue<Job>()
+    const decoder = ReadDocument(document) else {
+        return found
+    }
+    const list = ListIn(decoder, decoder.Root(), "tasks") else {
+        return found
+    }
+    var items = decoder.Items(list)
+    while items.Next(decoder) {
+        match ParseTask(decoder, items.Value) {
+            Ok(job): {
+                found.Enqueue($job)
+            }
+            Err(_): {}
+        }
+    }
+    found
+}
+
+// Reports whether a task should run now. `now` and the times are seconds
+// since the epoch, `minuteOfDay` the local minute of the day, `last` when
+// it last ran (0 for never) and `started` when the agent started.
+fn Due(job Job, now i64, minuteOfDay u32, last i64, started i64) bool {
+    if !job.Enabled return false
+    match job.Trigger.Kind {
+        Every: dueEvery(job.Trigger.Minutes, now, last, started)
+        At: dueAt(job.Trigger, now, minuteOfDay, last)
+        Login: last < started
+        Files: false
+    }
+}
+
+fn dueEvery(minutes u32, now i64, last i64, started i64) bool {
+    const since = last if last > 0 else started
+    now - since >= i64.From(minutes) * 60
+}
+
+fn dueAt(fired Trigger, now i64, minuteOfDay u32, last i64) bool {
+    const target = fired.Hour * 60 + fired.Minute
+    if minuteOfDay < target || minuteOfDay > target + 30 return false
+    now - last > 12 * 3600
+}
+
+// Puts the home folder in place of a leading `~`.
+fn Expand(path String, home String) String {
+    if path == "" || texts.ByteAt(path, 0) != 126 return text.Copy(path)
+    var rest = texts.Slice(path, 1, text.ByteLen(path))
+    while rest != "" && texts.ByteAt(rest, 0) == 47 {
+        rest = texts.Slice(rest, 1, text.ByteLen(rest))
+    }
+    if rest == "" return text.Copy(home)
+    home + "/" + rest
+}
+
+// Reads a folder named by the user as a folder in the home, unless the
+// path is absolute: `Inbox`, `home/Inbox` and `~/Inbox` are the same.
+fn InHome(path String, home String) String {
+    const full = Expand(path, home)
+    if full != "" && texts.ByteAt(full, 0) == 47 return full
+    var rest = text.Copy(full)
+    if full == "home" {
+        rest = ""
+    }
+    if text.StartsWith(full, "home/") {
+        rest = texts.Slice(full, 5, text.ByteLen(full))
+    }
+    if rest == "" return text.Copy(home)
+    home + "/" + rest
+}
+
+// The steps of a plan, in order.
+struct Steps {
+    texts texts.List
+    results texts.List
+    finished String
+
+    // Returns how many steps there are.
+    fn Len(self) i32 {
+        self.texts.Len()
+    }
+
+    // Returns what step `index` is to do.
+    fn Text(self, index i32) String {
+        self.texts.At(index)
+    }
+
+    // Returns what step `index` gave when it was done.
+    fn Result(self, index i32) String {
+        self.results.At(index)
+    }
+
+    // Reports whether step `index` is done.
+    fn Done(self, index i32) bool {
+        const at = u64.From(index) else {
+            return false
+        }
+        texts.ByteAt(self.finished, at) == 49
+    }
+
+    // Adds a step at the end.
+    fn Add(&self, what String, done bool, result String) void {
+        self.texts.Append(text.Copy(what))
+        self.results.Append(text.Copy(result))
+        self.finished += "1" if done else "0"
+    }
+
+    // Marks step `index` done with what it gave.
+    fn Finish(&self, index i32, result String) void {
+        const at = u64.From(index) else {
+            return
+        }
+        if index >= self.Len() return
+        self.results.Set(index, text.Copy(result))
+        const size = text.ByteLen(self.finished)
+        self.finished = texts.Slice(self.finished, 0, at) + "1" +
+            texts.Slice(self.finished, at + 1, size)
+    }
+}
+
+// Returns a plan without steps.
+fn NoSteps() Steps {
+    Steps { texts = texts.NewList() results = texts.NewList() finished = "" }
+}
+
+// Work in steps the agent resumes after a restart while it is active.
+struct Plan {
+    // Holds the name of the plan.
+    Id String
+    // Holds the title shown to the user.
+    Title String
+    // Holds `active`, `paused` or `done`.
+    Status String
+    // Holds the steps.
+    Steps Steps
+}
+
+// Returns the first step not done of an active plan.
+fn NextStep(plan Plan) Result<i32, String> {
+    if plan.Status != "active" return .Err("not active")
+    var index = 0
+    while index < plan.Steps.Len() {
+        if !plan.Steps.Done(index) return .Ok(index)
+        index += 1
+    }
+    .Err("no step left")
+}
+
+// Reads one plan: `id`, `title` and `steps` are needed, each step with its
+// `text`; other members are left out.
+fn ParsePlan(decoder gojson.Decoder, value gojson.Value) Result<Plan, String> {
+    if !IsObject(decoder, value) return .Err("not an object")
+    const id = textMember(decoder, value, "id") else problem {
+        return .Err(problem)
+    }
+    const title = textMember(decoder, value, "title") else problem {
+        return .Err(problem)
+    }
+    const active = "active"
+    const status = OptionalText(decoder, value, "status", active) else problem {
+        return .Err(problem)
+    }
+    const list = Member(decoder, value, "steps") else problem {
+        return .Err(problem)
+    }
+    const steps = parseSteps(decoder, list) else problem {
+        return .Err(problem)
+    }
+    .Ok(Plan { Id = id Title = title Status = status Steps = steps })
+}
+
+fn parseSteps(decoder gojson.Decoder, list gojson.Value) Result<Steps, String> {
+    if !IsList(decoder, list) return .Err("steps are not a list")
+    var steps = NoSteps()
+    var items = decoder.Items(list)
+    while items.Next(decoder) {
+        const step = items.Value
+        if !IsObject(decoder, step) return .Err("a step is not an object")
+        const what = textMember(decoder, step, "text") else problem {
+            return .Err(problem)
+        }
+        const done = OptionalBool(decoder, step, "done", false) else problem {
+            return .Err(problem)
+        }
+        const result = OptionalText(decoder, step, "result", "") else problem {
+            return .Err(problem)
+        }
+        steps.Add(what, done, result)
+    }
+    .Ok(steps)
+}
+
+// Reads a plan file. One plan that cannot be read spoils the file, so
+// nothing comes back; plans with an id that is not valid are left out.
+fn ParsePlans(document String) own collections.Queue<Plan> {
+    var found = collections.NewQueue<Plan>()
+    const decoder = ReadDocument(document) else {
+        return found
+    }
+    const list = decoder.Root()
+    if !IsList(decoder, list) return found
+    var read = collections.NewQueue<Plan>()
+    var items = decoder.Items(list)
+    while items.Next(decoder) {
+        const plan = ParsePlan(decoder, items.Value) else {
+            return found
+        }
+        if ValidId(plan.Id) {
+            read.Enqueue($plan)
+        }
+    }
+    discard found
+    read
+}
+
+// Writes a plan as one JSON object, its members in a fixed order.
+fn PlanJson(plan Plan) String {
+    var out = text.NewBuilder()
+    put(&out, "{\"id\":" + Quote(plan.Id) + ",\"title\":" + Quote(plan.Title))
+    put(&out, ",\"status\":" + Quote(plan.Status) + ",\"steps\":[")
+    var index = 0
+    while index < plan.Steps.Len() {
+        if index != 0 {
+            put(&out, ",")
+        }
+        const finished = plan.Steps.Done(index)
+        const done = "true" if finished else "false"
+        put(&out, "{\"text\":" + Quote(plan.Steps.Text(index)))
+        put(&out, ",\"done\":" + done + ",\"result\":")
+        put(&out, Quote(plan.Steps.Result(index)) + "}")
+        index += 1
+    }
+    put(&out, "]}")
+    const written = out.Finish() else {
+        return "{}"
+    }
+    written
+}

@@ -1,0 +1,225 @@
+package sinty.agent
+
+import reals
+import std.format
+import std.parse
+import std.text
+import texts
+
+fn textExtensions() String {
+    "|.txt|.md|.csv|.tsv|.json|.xml|.html|.htm|.rst|.org|.tex|.log|.ini" +
+        "|.toml|.yaml|.yml|.c|.h|.cpp|.rs|.zig|.go|.py|.js|.ts|.vala|.java" +
+        "|.sh|.css|.sql|.ics|.vcf|.eml|.srt|.conf|"
+}
+
+// Reports whether a file name has the extension of a text file the search
+// reads, whatever its case.
+fn IsText(name String) bool {
+    const size = text.ByteLen(name)
+    var dot = size
+    var at = size
+    while at > 0 {
+        at -= 1
+        if texts.ByteAt(name, at) == 46 {
+            dot = at
+            break
+        }
+    }
+    if dot == size || size - dot > 16 return false
+    const extension = texts.Lower(texts.Slice(name, dot, size))
+    text.Contains(textExtensions(), "|" + extension + "|")
+}
+
+fn wordByte(code u64) bool {
+    if code >= 128 return true
+    if code >= 48 && code <= 57 return true
+    if code >= 65 && code <= 90 return true
+    code >= 97 && code <= 122
+}
+
+fn endings() texts.List {
+    texts.Split("zioni,zione,mente,ments,ment,ing,ies,es,s,i,e,a,o", 44)
+}
+
+fn stem(word String) String {
+    const cut = endings()
+    const size = text.ByteLen(word)
+    var index = 0
+    while index < cut.Len() {
+        const ending = cut.At(index)
+        const length = text.ByteLen(ending)
+        if size > length + 3 && text.EndsWith(word, ending) {
+            return texts.Slice(word, 0, size - length)
+        }
+        index += 1
+    }
+    text.Copy(word)
+}
+
+// Splits a text into words of two bytes or more, letters and digits and
+// any byte past ASCII, folded to lower case with their endings cut so that
+// close words meet.
+fn Tokens(value String) texts.List {
+    var found = texts.NewList()
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size {
+        while at < size && !wordByte(texts.ByteAt(value, at)) {
+            at += 1
+        }
+        const start = at
+        while at < size && wordByte(texts.ByteAt(value, at)) {
+            at += 1
+        }
+        if at - start >= 2 {
+            found.Append(stem(texts.Lower(texts.Slice(value, start, at))))
+        }
+    }
+    found
+}
+
+// How many times each word appears across the files searched.
+struct Frequencies {
+    words texts.List
+    counts texts.List
+
+    // Counts the words of one file.
+    fn Add(&self, words texts.List) void {
+        var index = 0
+        while index < words.Len() {
+            self.count(words.At(index))
+            index += 1
+        }
+    }
+
+    fn count(&self, word String) void {
+        const at = self.words.Find(word)
+        if at < 0 {
+            self.words.Append(text.Copy(word))
+            self.counts.Append("1")
+            return
+        }
+        self.counts.Set(at, format.U64(self.Of(word) + 1))
+    }
+
+    // Returns how many times a word was counted, 1 when never.
+    fn Of(self, word String) u64 {
+        const at = self.words.Find(word)
+        if at < 0 return 1
+        match parse.U64(self.counts.At(at)) {
+            Ok(number): number
+            Err(_): 1
+        }
+    }
+}
+
+// Returns empty word counts.
+fn NewFrequencies() Frequencies {
+    Frequencies { words = texts.NewList() counts = texts.NewList() }
+}
+
+// A file as the search sees it.
+struct Document {
+    // Holds where the file is.
+    Path String
+    // Holds its name, matched against the query too.
+    Name String
+    // Holds its words, from Tokens.
+    Words texts.List
+}
+
+fn occurrences(words texts.List, word String) f64 {
+    var found = 0.0
+    var index = 0
+    while index < words.Len() {
+        if words.Is(index, word) {
+            found += 1.0
+        }
+        index += 1
+    }
+    found
+}
+
+// Scores a file for a query with BM25 over its words, plus a bonus for
+// each query word found in its name. `total` counts the files searched.
+fn Lexical(
+    query texts.List,
+    document Document,
+    frequencies Frequencies,
+    total u64
+) f64 {
+    if query.Len() == 0 return 0.0
+    var score = 0.0
+    var words = document.Words.Len()
+    if words < 1 {
+        words = 1
+    }
+    const length = reals.Of(i64.From(words))
+    const name = texts.Lower(document.Name)
+    var index = 0
+    while index < query.Len() {
+        const word = query.At(index)
+        const frequency = occurrences(document.Words, word)
+        const inName = text.Contains(name, word)
+        if frequency > 0.0 || inName {
+            const seen = reals.OfUnsigned(frequencies.Of(word))
+            const files = reals.OfUnsigned(total)
+            const rarity = reals.Log(1.0 + (files - seen + 0.5) / (seen + 0.5))
+            const scale = 1.2 * (1.0 - 0.75 + 0.75 * length / 400.0)
+            score += rarity * (frequency * 2.2 / (frequency + scale))
+            if inName {
+                score += rarity * 1.5
+            }
+        }
+        index += 1
+    }
+    score
+}
+
+fn continuation(code u64) bool {
+    code >= 128 && code < 192
+}
+
+// Returns up to 200 bytes of a text around the first query word it holds,
+// whole characters only, with line ends and tabs made spaces.
+fn Snippet(value String, query texts.List) String {
+    const lowered = texts.Lower(value)
+    var best u64 = 0
+    var index = 0
+    while index < query.Len() {
+        match text.Find(lowered, query.At(index)) {
+            Some(at): {
+                best = at
+                break
+            }
+            None: {}
+        }
+        index += 1
+    }
+    var start u64 = 0
+    if best > 60 {
+        start = best - 60
+    }
+    var end = start + 200
+    if end > text.ByteLen(value) {
+        end = text.ByteLen(value)
+    }
+    while start < end && continuation(texts.ByteAt(value, start)) {
+        start += 1
+    }
+    while end > start && continuation(texts.ByteAt(value, end - 1)) {
+        end -= 1
+    }
+    if end > start && texts.ByteAt(value, end - 1) >= 192 {
+        end -= 1
+    }
+    flattened(texts.Slice(value, start, end))
+}
+
+fn flattened(value String) String {
+    texts.Replace(
+        texts.Replace(texts.Replace(value, "\n", " "), "\r", " "),
+        "\t",
+        " "
+    )
+}

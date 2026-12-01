@@ -1,0 +1,298 @@
+package sinty.agent
+
+import gojson
+import std.format
+import std.text
+import texts
+
+// How a change is put back.
+enum ChangeKind {
+    // A setting written back to its value before.
+    Setting
+    // A profile switched back.
+    Profile
+    // Ctrl+Z pressed in the application.
+    CtrlZ
+    // An instruction the model follows.
+    Instruction
+}
+
+// A change the agent made and may undo.
+struct Change {
+    // Holds the number of the change, from 1.
+    Id u32
+    // Holds when it was made, in seconds since the epoch.
+    Time i64
+    // Holds the tool that made it.
+    Tool String
+    // Holds the application it happened in, or nothing.
+    App String
+    // Holds what it did, in a few words.
+    Summary String
+    // Holds how it is put back.
+    Kind ChangeKind
+    // Holds what puts it back: a value, or an instruction.
+    Undo String
+    // Holds the settings schema of a setting change.
+    Schema String
+    // Holds the settings path of a relocatable schema.
+    Path String
+    // Holds the settings key of a setting change.
+    Key String
+    // Holds whether it was already undone.
+    Undone bool
+}
+
+fn journalSize() u32 {
+    64
+}
+
+fn emptyChange() Change {
+    Change {
+        Id = 0
+        Time = 0
+        Tool = ""
+        App = ""
+        Summary = ""
+        Kind = .Instruction
+        Undo = ""
+        Schema = ""
+        Path = ""
+        Key = ""
+        Undone = false
+    }
+}
+
+// The last 64 changes, oldest forgotten first.
+struct Journal {
+    items [64]Change
+    next u32
+
+    fn slot(self, id u32) usize {
+        usize.From(id % journalSize())
+    }
+
+    // Keeps a change and returns the number it gets.
+    fn Add(&self, $change Change) u32 {
+        const id = self.next
+        self.next += 1
+        var kept = change
+        kept.Id = id
+        kept.Undone = false
+        self.items[self.slot(id)] = kept
+        id
+    }
+
+    // Returns a change by number while the journal still holds it.
+    fn Get(self, id u32) Result<Change, String> {
+        const at = self.slot(id)
+        if self.items[at].Id != id || id == 0 return .Err("forgotten")
+        .Ok(copyChange(self.items[at]))
+    }
+
+    // Marks a change undone.
+    fn MarkUndone(&self, id u32) void {
+        const at = self.slot(id)
+        if self.items[at].Id == id && id != 0 {
+            self.items[at].Undone = true
+        }
+    }
+
+    // Returns the newest change not undone yet.
+    fn Last(self) Result<Change, String> {
+        var id = self.next
+        while id > 1 && self.next - id < journalSize() {
+            id -= 1
+            match self.Get(id) {
+                Ok(change): {
+                    if !change.Undone return .Ok(change)
+                }
+                Err(_): {}
+            }
+        }
+        .Err("nothing to undo")
+    }
+
+    // Writes the changes held, newest first, as a JSON array.
+    fn ListJson(self) String {
+        var out = text.NewBuilder()
+        put(&out, "[")
+        var id = self.next
+        var first = true
+        while id > 1 && self.next - id < journalSize() {
+            id -= 1
+            match self.Get(id) {
+                Ok(change): {
+                    if !first {
+                        put(&out, ",")
+                    }
+                    first = false
+                    put(&out, changeJson(change))
+                }
+                Err(_): {}
+            }
+        }
+        put(&out, "]")
+        const written = out.Finish() else {
+            return "[]"
+        }
+        written
+    }
+}
+
+fn copyChange(change Change) Change {
+    Change {
+        Id = change.Id
+        Time = change.Time
+        Tool = text.Copy(change.Tool)
+        App = text.Copy(change.App)
+        Summary = text.Copy(change.Summary)
+        Kind = change.Kind
+        Undo = text.Copy(change.Undo)
+        Schema = text.Copy(change.Schema)
+        Path = text.Copy(change.Path)
+        Key = text.Copy(change.Key)
+        Undone = change.Undone
+    }
+}
+
+fn changeJson(change Change) String {
+    "{\"id\":" + format.U64(u64.From(change.Id)) + ",\"time\":" +
+        format.I64(change.Time) + ",\"tool\":" + Quote(change.Tool) +
+        ",\"app\":" + Quote(change.App) + ",\"summary\":" +
+        Quote(change.Summary) + ",\"undo\":" + Quote(change.Undo) +
+        ",\"undone\":" + ("true" if change.Undone else "false") + "}"
+}
+
+// Returns an empty journal.
+fn NewJournal() Journal {
+    Journal {
+        items = [
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange(),
+            emptyChange(), emptyChange(), emptyChange(), emptyChange()
+        ]
+        next = 1
+    }
+}
+
+// Returns a new change to keep in a journal.
+fn NewChange(
+    time i64,
+    tool String,
+    summary String,
+    kind ChangeKind,
+    undo String
+) Change {
+    var change = emptyChange()
+    change.Time = time
+    change.Tool = text.Copy(tool)
+    change.Summary = text.Copy(summary)
+    change.Kind = kind
+    change.Undo = text.Copy(undo)
+    change
+}
+
+// Reads the undo instruction an intent returned; nothing when it has none
+// or says there is nothing to undo.
+fn UndoOf(result String) Result<String, String> {
+    const decoder = ReadDocument(result) else problem {
+        return .Err(problem)
+    }
+    const value = Member(decoder, decoder.Root(), "undo") else problem {
+        return .Err(problem)
+    }
+    const written = TextOf(decoder, value) else problem {
+        return .Err(problem)
+    }
+    const trimmed = trimBlank(written)
+    const lowered = texts.Lower(trimmed)
+    if trimmed == "" || text.StartsWith(lowered, "nothing to undo") {
+        return .Err("nothing to undo")
+    }
+    .Ok(trimmed)
+}
+
+// Cuts spaces, tabs and line ends from both ends.
+fn trimBlank(value String) String {
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    while start < size && blank(texts.ByteAt(value, start)) {
+        start += 1
+    }
+    var end = size
+    while end > start && blank(texts.ByteAt(value, end - 1)) {
+        end -= 1
+    }
+    texts.Slice(value, start, end)
+}
+
+fn blank(code u64) bool {
+    code == 32 || code == 9 || code == 13 || code == 10
+}
+
+// Tells how an undo instruction is carried out.
+fn KindOf(undo String) ChangeKind {
+    if texts.Lower(undo) == "ctrl+z" return .CtrlZ
+    .Instruction
+}
+
+// Picks the undo action among the actions of an application: one whose
+// name ends in `.undo`, enabled, the window's when there are several.
+fn UndoAction(actions String) Result<String, String> {
+    const decoder = ReadDocument(actions) else problem {
+        return .Err(problem)
+    }
+    const list = ListIn(decoder, decoder.Root(), "actions") else problem {
+        return .Err(problem)
+    }
+    var best = ""
+    var items = decoder.Items(list)
+    while items.Next(decoder) {
+        const name = actionName(decoder, items.Value)
+        if !text.EndsWith(name, ".undo") continue
+        if best == "" || text.StartsWith(name, "win.") {
+            best = name
+        }
+    }
+    if best == "" return .Err("no undo action")
+    .Ok(best)
+}
+
+fn actionName(decoder gojson.Decoder, value gojson.Value) String {
+    match TextOf(decoder, value) {
+        Ok(name): {
+            return name
+        }
+        Err(_): {}
+    }
+    const named = Member(decoder, value, "name") else {
+        return ""
+    }
+    const name = TextOf(decoder, named) else {
+        return ""
+    }
+    match Member(decoder, value, "enabled") {
+        Ok(state): match BoolOf(decoder, state) {
+            Ok(enabled): {
+                if !enabled return ""
+            }
+            Err(_): {}
+        }
+        Err(_): {}
+    }
+    name
+}

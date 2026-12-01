@@ -1,0 +1,48 @@
+package sinty.agent
+
+import linux
+import std.bytes
+
+fn clean(environment String) bool {
+    EnvironmentIsClean(bytes.FromText(environment))
+}
+
+test "a preloaded library spoils the environment" {
+    expect(!clean("HOME=/x\0LD_PRELOAD=/tmp/evil.so\0"))
+    expect(clean("HOME=/x\0LANG=it\0"))
+}
+
+test "system library paths do not spoil the environment" {
+    expect(
+        clean(
+            "LD_LIBRARY_PATH=/usr/lib:/usr/lib\0" +
+            "GI_TYPELIB_PATH=/usr/lib/girepository-1.0\0"
+        )
+    )
+    expect(!clean("LD_LIBRARY_PATH=/usr/lib:/tmp/evil\0"))
+    expect(!clean("LD_LIBRARY_PATH=/usr/lib:\0"))
+    expect(!clean("LD_LIBRARY_PATH=/usr/../tmp\0"))
+    expect(!clean("GI_TYPELIB_PATH=/home/x\0"))
+}
+
+test "nobody is trusted without a live process" {
+    expect(!Trusted(0, ""))
+    expect(!Remote(0, ""))
+}
+
+test "canonical removes only the compat root" {
+    expect(Canonical("/compat/linux/usr/bin/x") == "/usr/bin/x")
+    expect(Canonical("/usr/bin/x") == "/usr/bin/x")
+    expect(Canonical("/compat/linuxevil/x") == "/compat/linuxevil/x")
+}
+
+test "an extra program is trusted as it is" {
+    const current = i32.From(linux.Process()) else {
+        expect(false)
+        return
+    }
+    const program = ExeOf(current)
+    expect(program != "unknown")
+    expect(Trusted(current, "/nowhere:" + program))
+    expect(!Trusted(current, ""))
+}

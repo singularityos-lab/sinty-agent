@@ -1,0 +1,65 @@
+package sinty.agent
+
+fn same(left Verdict, right Verdict) bool {
+    verdictCode(left) == verdictCode(right)
+}
+
+fn verdictCode(verdict Verdict) i32 {
+    match verdict {
+        Run: 0
+        Confirm: 1
+        Refuse: 2
+    }
+}
+
+fn modeIs(read Option<Mode>, expected String) bool {
+    match read {
+        Some(mode): ModeName(mode) == expected
+        None: expected == ""
+    }
+}
+
+test "an outsider gets no mode for free" {
+    const lasting = DecideOutsider(.Autopilot, .Irreversible, false, false)
+    expect(same(lasting, .Confirm))
+    expect(same(DecideOutsider(.Autopilot, .Read, false, false), .Confirm))
+    expect(same(DecideOutsider(.Autopilot, .Read, true, false), .Run))
+    expect(same(DecideOutsider(.Plan, .Undoable, false, false), .Refuse))
+    expect(same(DecideOutsider(.Autopilot, .Read, true, true), .Refuse))
+}
+
+test "stop refuses everything" {
+    expect(same(Decide(.Autopilot, .Read, false, true), .Refuse))
+}
+
+test "plan only reads" {
+    expect(same(Decide(.Plan, .Read, true, false), .Run))
+    expect(same(Decide(.Plan, .Undoable, false, false), .Refuse))
+}
+
+test "ask confirms what cannot be undone" {
+    expect(same(Decide(.Ask, .Undoable, true, false), .Run))
+    expect(same(Decide(.Ask, .Irreversible, false, false), .Confirm))
+}
+
+test "auto confirms only after reading outside content" {
+    expect(same(Decide(.Auto, .Irreversible, false, false), .Run))
+    expect(same(Decide(.Auto, .Irreversible, true, false), .Confirm))
+}
+
+test "autopilot never asks" {
+    expect(same(Decide(.Autopilot, .Irreversible, true, false), .Run))
+}
+
+test "an unknown risk counts as irreversible" {
+    expect(RiskName(ParseRisk("whatever")) == "irreversible")
+}
+
+test "a mode in the configuration never reaches autopilot" {
+    expect(modeIs(ModeFromConfig("{\"mode\":\"plan\"}"), "plan"))
+    expect(modeIs(ModeFromConfig("{\"mode\":\"auto\"}"), "auto"))
+    expect(modeIs(ModeFromConfig("{\"mode\":\"autopilot\"}"), "auto"))
+    expect(modeIs(ModeFromConfig("{\"provider\":\"local\"}"), ""))
+    expect(modeIs(ModeFromConfig("{\"mode\":\"root\"}"), ""))
+    expect(modeIs(ModeFromConfig("not json"), ""))
+}

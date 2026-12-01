@@ -1,0 +1,86 @@
+package sinty.agent
+
+fn lastId(journal Journal) u32 {
+    match journal.Last() {
+        Ok(change): change.Id
+        Err(_): 0
+    }
+}
+
+fn undoText(result String) String {
+    match UndoOf(result) {
+        Ok(written): written
+        Err(_): "NONE"
+    }
+}
+
+fn actionOf(actions String) String {
+    match UndoAction(actions) {
+        Ok(name): name
+        Err(_): "NONE"
+    }
+}
+
+test "the journal hands back the newest change still to undo" {
+    var journal = NewJournal()
+    var dark = NewChange(1, "settings_set", "dark", .Setting, "'light'")
+    dark.Schema = "s"
+    dark.Key = "k"
+    const first = journal.Add($dark)
+    var moved = NewChange(2, "app_invoke", "maps_move", .Instruction, "x")
+    moved.App = "dev.sinty.Maps"
+    const second = journal.Add($moved)
+    expect(lastId(journal) == second)
+    journal.MarkUndone(second)
+    expect(lastId(journal) == first)
+    journal.MarkUndone(first)
+    expect(lastId(journal) == 0)
+}
+
+test "the ring forgets what falls out of it" {
+    var journal = NewJournal()
+    const first = journal.Add($NewChange(0, "t", "s", .Instruction, "u"))
+    var index = 0
+    while index < 64 {
+        discard journal.Add($NewChange(0, "t", "s", .Instruction, "u"))
+        index += 1
+    }
+    match journal.Get(first) {
+        Ok(_): expect(false)
+        Err(_): expect(true)
+    }
+}
+
+test "undo text comes from the intent result" {
+    const moved = undoText("{\"undo\":\"maps_move with lat 1\"}")
+    expect(moved == "maps_move with lat 1")
+    expect(undoText("{\"undo\":\"nothing to undo\"}") == "NONE")
+    expect(undoText("{\"undo\":\"  Nothing to undo here\"}") == "NONE")
+    expect(undoText("plain") == "NONE")
+    match KindOf("Ctrl+Z") {
+        CtrlZ: expect(true)
+        _: expect(false)
+    }
+}
+
+test "the undo action prefers the window one and skips disabled ones" {
+    const both = "[{\"name\":\"app.undo\"},{\"name\":\"win.undo\"}]"
+    expect(actionOf(both) == "win.undo")
+    expect(actionOf("[{\"name\":\"win.undo\",\"enabled\":false}]") == "NONE")
+    expect(actionOf("{\"actions\":[{\"name\":\"doc.undo\"}]}") == "doc.undo")
+    expect(actionOf("[\"app.undo\",\"app.redo\"]") == "app.undo")
+}
+
+test "the journal lists newest first as the reference writes it" {
+    var journal = NewJournal()
+    discard journal.Add($NewChange(5, "a", "first \"one\"", .Instruction, "u"))
+    discard journal.Add($NewChange(6, "b", "second", .CtrlZ, "ctrl+z"))
+    journal.MarkUndone(2)
+    expect(
+        journal.ListJson() ==
+        "[{\"id\":2,\"time\":6,\"tool\":\"b\",\"app\":\"\",\"summary\":" +
+        "\"second\",\"undo\":\"ctrl+z\",\"undone\":true},{\"id\":1," +
+        "\"time\":5,\"tool\":\"a\",\"app\":\"\",\"summary\":" +
+        "\"first \\\"one\\\"\",\"undo\":\"u\",\"undone\":false}]"
+    )
+}

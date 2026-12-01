@@ -1,0 +1,201 @@
+package sinty.agent
+
+import gojson
+import std.parse
+import std.text
+import texts
+
+// Reads a JSON document; the error tells why it is not JSON.
+fn ReadDocument(document String) Result<own gojson.Decoder, String> {
+    gojson.NewTextDecoder(document)
+}
+
+// Returns the member of an object with exactly this name; when the name is
+// written twice the last one counts. Nothing comes back for a value that
+// is not an object.
+fn Member(
+    decoder gojson.Decoder,
+    object gojson.Value,
+    key String
+) Result<gojson.Value, String> {
+    if !IsObject(decoder, object) return .Err("not an object")
+    var members = decoder.Members(object)
+    var found = false
+    var last = object
+    while members.Next(decoder) {
+        if members.Key == key {
+            found = true
+            last = members.Value
+        }
+    }
+    if !found return .Err("no " + key)
+    .Ok(last)
+}
+
+// Reports whether a value is an object.
+fn IsObject(decoder gojson.Decoder, value gojson.Value) bool {
+    match decoder.Kind(value) {
+        Object: true
+        _: false
+    }
+}
+
+// Reports whether a value is an array.
+fn IsList(decoder gojson.Decoder, value gojson.Value) bool {
+    match decoder.Kind(value) {
+        List: true
+        _: false
+    }
+}
+
+// Returns a string value, decoded; an error for any other kind.
+fn TextOf(decoder gojson.Decoder, value gojson.Value) Result<String, String> {
+    match decoder.Kind(value) {
+        Text: .Ok(decoder.Unquote(value))
+        _: .Err("not a string")
+    }
+}
+
+// Returns a number written as an integer that fits 64 bits; an error for
+// a fraction, an exponent or any other kind.
+fn IntegerOf(decoder gojson.Decoder, value gojson.Value) Result<i64, String> {
+    match decoder.Kind(value) {
+        Number: integerText(RawOf(decoder, value))
+        _: .Err("not a number")
+    }
+}
+
+fn integerText(written String) Result<i64, String> {
+    const size = text.ByteLen(written)
+    var at u64 = 0
+    if size > 0 && texts.ByteAt(written, 0) == 45 {
+        at = 1
+    }
+    if at >= size return .Err("not an integer")
+    while at < size {
+        const code = texts.ByteAt(written, at)
+        if code < 48 || code > 57 return .Err("not an integer")
+        at += 1
+    }
+    match parse.I64(written) {
+        Ok(number): .Ok(number)
+        Err(_): .Err("out of range")
+    }
+}
+
+// Returns `true` or `false`; an error for any other kind.
+fn BoolOf(decoder gojson.Decoder, value gojson.Value) Result<bool, String> {
+    match decoder.Kind(value) {
+        Bool: .Ok(texts.ByteAt(RawOf(decoder, value), 0) == 116)
+        _: .Err("not a boolean")
+    }
+}
+
+// Returns a value as it is written in the document.
+fn RawOf(decoder gojson.Decoder, value gojson.Value) String {
+    const raw = decoder.Raw(value)
+    const written = raw.Text() else {
+        return ""
+    }
+    written
+}
+
+// Returns a string member of the object at the top of a document.
+fn TextField(document String, key String) Result<String, String> {
+    const decoder = ReadDocument(document) else problem {
+        return .Err(problem)
+    }
+    const value = Member(decoder, decoder.Root(), key) else problem {
+        return .Err(problem)
+    }
+    TextOf(decoder, value)
+}
+
+// Writes a text as a JSON string: quotes, backslashes and control bytes
+// escaped, everything else as it is.
+fn Quote(value String) String {
+    var out = text.NewBuilder()
+    put(&out, "\"")
+    const size = text.ByteLen(value)
+    var segment u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 34 || code == 92 || code < 32 {
+            put(&out, texts.Slice(value, segment, at))
+            put(&out, escaped(code))
+            segment = at + 1
+        }
+        at += 1
+    }
+    put(&out, texts.Slice(value, segment, size))
+    put(&out, "\"")
+    const quoted = out.Finish() else {
+        return "\"\""
+    }
+    quoted
+}
+
+// Adds a text to a builder that is being filled.
+fn put(&out text.Builder, value String) void {
+    // A builder fails only when memory runs out; the text is then cut short.
+    discard out.Write(value)
+}
+
+fn escaped(code u64) String {
+    if code == 34 return "\\\""
+    if code == 92 return "\\\\"
+    if code == 8 return "\\b"
+    if code == 9 return "\\t"
+    if code == 10 return "\\n"
+    if code == 12 return "\\f"
+    if code == 13 return "\\r"
+    "\\u00" + hexDigit(code / 16) + hexDigit(code % 16)
+}
+
+fn hexDigit(value u64) String {
+    texts.Slice("0123456789abcdef", value, value + 1)
+}
+
+// Returns a value that is an array, or the array held by member `key`
+// when the value is an object.
+fn ListIn(
+    decoder gojson.Decoder,
+    value gojson.Value,
+    key String
+) Result<gojson.Value, String> {
+    if IsList(decoder, value) return .Ok(value)
+    const inner = Member(decoder, value, key) else problem {
+        return .Err(problem)
+    }
+    if !IsList(decoder, inner) return .Err("not a list")
+    .Ok(inner)
+}
+
+// Returns a string member, or `fallback` when there is none; a member of
+// another kind is an error.
+fn OptionalText(
+    decoder gojson.Decoder,
+    object gojson.Value,
+    key String,
+    fallback String
+) Result<String, String> {
+    match Member(decoder, object, key) {
+        Ok(value): TextOf(decoder, value)
+        Err(_): .Ok(text.Copy(fallback))
+    }
+}
+
+// Returns a boolean member, or `fallback` when there is none; a member of
+// another kind is an error.
+fn OptionalBool(
+    decoder gojson.Decoder,
+    object gojson.Value,
+    key String,
+    fallback bool
+) Result<bool, String> {
+    match Member(decoder, object, key) {
+        Ok(value): BoolOf(decoder, value)
+        Err(_): .Ok(fallback)
+    }
+}

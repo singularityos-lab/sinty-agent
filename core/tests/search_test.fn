@@ -1,0 +1,54 @@
+package sinty.agent
+
+import std.text
+import texts
+
+test "text files are recognised by extension" {
+    expect(IsText("Notes.MD"))
+    expect(IsText("bill.csv"))
+    expect(!IsText("photo.jpg"))
+    expect(!IsText("README"))
+}
+
+test "tokens fold case and endings so close words meet" {
+    const words = Tokens("Invoices, INVOICE and fatture: fattura!")
+    expect(words.At(0) == "invoic")
+    expect(words.At(1) == "invoic")
+    expect(words.At(3) == words.At(4))
+}
+
+fn document(path String, name String, body String) Document {
+    Document {
+        Path = text.Copy(path)
+        Name = text.Copy(name)
+        Words = Tokens(body)
+    }
+}
+
+test "lexical ranking prefers the file about the query" {
+    const trip = document(
+        "/a",
+        "trip.md",
+        "train tickets to rome and the hotel booking for the trip"
+    )
+    const bill = document(
+        "/b",
+        "electricity-bill.txt",
+        "electricity bill for october, amount due 84 euro"
+    )
+    var frequencies = NewFrequencies()
+    frequencies.Add(trip.Words)
+    frequencies.Add(bill.Words)
+    const query = Tokens("electricity bills")
+    const forBill = Lexical(query, bill, frequencies, 2)
+    expect(forBill > Lexical(query, trip, frequencies, 2))
+    expect(Lexical(Tokens("trip"), trip, frequencies, 2) > 0.0)
+}
+
+test "a snippet holds the word and no line ends" {
+    const found = Snippet("line one\nthe bill is here", Tokens("bill"))
+    expect(text.Contains(found, "bill"))
+    expect(!text.Contains(found, "\n"))
+    expect(Snippet("abc", texts.NewList()) == "abc")
+    expect(Snippet("caffè", texts.NewList()) == "caff")
+}

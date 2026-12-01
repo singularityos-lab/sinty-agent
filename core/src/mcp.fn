@@ -1,0 +1,151 @@
+package sinty.agent
+
+import gojson
+import std.text
+
+// What a tool call gives back.
+struct Outcome {
+    // Holds the text the model reads.
+    Text String
+    // Holds whether the call failed.
+    Failed bool
+    // Holds a PNG picture in base64, or nothing.
+    Image String
+}
+
+// Returns the outcome of a call that worked.
+fn Done(value String) Outcome {
+    Outcome { Text = text.Copy(value) Failed = false Image = "" }
+}
+
+// Returns the outcome of a call that failed.
+fn Failure(value String) Outcome {
+    Outcome { Text = text.Copy(value) Failed = true Image = "" }
+}
+
+fn protocolVersion() String {
+    "2025-06-18"
+}
+
+fn reply(id String, result String) String {
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+}
+
+fn failure(id String, code String, message String) String {
+    "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + code +
+        ",\"message\":\"" + message + "\"}}"
+}
+
+// Writes a request id back the way it came, strings re-escaped.
+fn idText(decoder gojson.Decoder, id gojson.Value) String {
+    match TextOf(decoder, id) {
+        Ok(value): Quote(value)
+        Err(_): RawOf(decoder, id)
+    }
+}
+
+// Answers one line of MCP. Nothing comes back for a notification.
+// `call` runs a tool of the catalog with its name and the JSON text of
+// its arguments.
+fn HandleLine(line String, call fn(String, String) Outcome) Option<String> {
+    const decoder = ReadDocument(line) else {
+        return .Some(failure("null", "-32700", "parse error"))
+    }
+    const request = decoder.Root()
+    if !IsObject(decoder, request) {
+        return .Some(failure("null", "-32600", "invalid request"))
+    }
+    const method = Member(decoder, request, "method") else {
+        return .None
+    }
+    const name = TextOf(decoder, method) else {
+        return .Some(failure("null", "-32600", "invalid request"))
+    }
+    const idValue = Member(decoder, request, "id") else {
+        return .None
+    }
+    const id = idText(decoder, idValue)
+    var params Option<gojson.Value> = .None
+    match Member(decoder, request, "params") {
+        Ok(value): {
+            params = .Some(value)
+        }
+        Err(_): {}
+    }
+    if name == "initialize" {
+        return .Some(reply(id, initialized(decoder, params)))
+    }
+    if name == "ping" return .Some(reply(id, "{}"))
+    if name == "tools/list" return .Some(reply(id, ListJson()))
+    if name == "tools/call" return .Some(toolCall(decoder, id, params, call))
+    .Some(failure(id, "-32601", "method not found"))
+}
+
+fn initialized(decoder gojson.Decoder, params Option<gojson.Value>) String {
+    var version = protocolVersion()
+    match params {
+        Some(value): match Member(decoder, value, "protocolVersion") {
+            Ok(asked): match TextOf(decoder, asked) {
+                Ok(named): {
+                    version = named
+                }
+                Err(_): {}
+            }
+            Err(_): {}
+        }
+        None: {}
+    }
+    "{\"protocolVersion\":\"" + version +
+        "\",\"capabilities\":{\"tools\":{}},\"serverInfo\":" +
+        "{\"name\":\"sinty-agent\",\"version\":\"0.1.0\"}}"
+}
+
+fn toolCall(
+    decoder gojson.Decoder,
+    id String,
+    params Option<gojson.Value>,
+    call fn(String, String) Outcome
+) String {
+    var given = decoder.Root()
+    match params {
+        Some(value): {
+            given = value
+        }
+        None: {
+            return failure(id, "-32602", "missing params")
+        }
+    }
+    if !IsObject(decoder, given) return failure(id, "-32602", "missing params")
+    const nameValue = Member(decoder, given, "name") else {
+        return failure(id, "-32602", "missing name")
+    }
+    const name = TextOf(decoder, nameValue) else {
+        return failure(id, "-32602", "unknown tool")
+    }
+    match FindTool(name) {
+        Ok(_): {}
+        Err(_): {
+            return failure(id, "-32602", "unknown tool")
+        }
+    }
+    var arguments = "{}"
+    match Member(decoder, given, "arguments") {
+        Ok(value): {
+            arguments = RawOf(decoder, value)
+        }
+        Err(_): {}
+    }
+    const outcome = call(name, arguments)
+    var picture = ""
+    if outcome.Image != "" {
+        picture = ",{\"type\":\"image\",\"mimeType\":\"image/png\"," +
+            "\"data\":\"" +
+            outcome.Image + "\"}"
+    }
+    const failed = "true" if outcome.Failed else "false"
+    reply(
+        id,
+        "{\"content\":[{\"type\":\"text\",\"text\":" + Quote(outcome.Text) +
+        "}" + picture + "],\"isError\":" + failed + "}"
+    )
+}
