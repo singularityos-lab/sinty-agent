@@ -1,0 +1,195 @@
+package main
+
+import linux
+import sinty.agent
+import sinty.relay
+import std.format
+
+struct modelMcp {
+    fd i32
+    nextID i64
+    input lineReader
+}
+
+// Holds the two GVariant pointers used to activate the daemon.
+struct ActivateArgs {
+    // Contains the well-known service name.
+    Name *void
+    // Contains the activation flags.
+    Flags *void
+}
+
+extern c fn runtimeDirectory() *const u8 as g_get_user_runtime_dir
+extern c fn sleepMicros(duration usize) void as g_usleep
+extern c fn sessionConnection(
+    kind i32,
+    cancel *void,
+    errorOut *void
+) *void as g_bus_get_sync
+extern c fn variantString(value *const u8) *void as g_variant_new_string
+extern c fn variantUInt(value u32) *void as g_variant_new_uint32
+extern c fn variantTuple(&children ActivateArgs, count usize) *void
+as g_variant_new_tuple
+extern c fn releaseVariant(value *void) void as g_variant_unref
+extern c fn activationCall(
+    connection *void,
+    target *const u8,
+    path *const u8,
+    interfaceName *const u8,
+    method *const u8,
+    args *void,
+    replyType *const void,
+    flags i32,
+    milliseconds i32,
+    cancel *void,
+    errorOut *void
+) *void as g_dbus_connection_call_sync
+
+fn startDaemon() void {
+    // SAFETY: the session connection and variants live through the bus call.
+    unsafe {
+        const bus = sessionConnection(2, null<*void>(), null<*void>())
+        if isNull(bus) return
+        var args = ActivateArgs {
+            Name = variantString(cString("dev.sinty.Agent"))
+            Flags = variantUInt(0)
+        }
+        const reply = activationCall(
+            bus, cString("org.freedesktop.DBus"),
+            cString("/org/freedesktop/DBus"), cString("org.freedesktop.DBus"),
+            cString("StartServiceByName"), variantTuple(&args, 2),
+            null<*const void>(), 0, 5000, null<*void>(), null<*void>()
+        )
+        if !isNull(reply) { releaseVariant(reply) }
+        releaseObject(bus)
+    }
+}
+
+fn daemonDescriptor() i32 {
+    var tries = 0
+    while tries < 50 {
+        // SAFETY: GLib returns the process-lifetime runtime directory.
+        unsafe {
+            const fd = relay.ConnectRuntime(runtimeDirectory(), 524288)
+            if fd != -1 return fd
+        }
+        if tries == 0 { startDaemon() }
+        sleepMicros(100000)
+        tries += 1
+    }
+    - 1
+}
+
+fn daemonError() String {
+    "sinty-agentd does not answer"
+}
+
+fn openMcp() Result<modelMcp, String> {
+    const fd = daemonDescriptor()
+    if fd < 0 return .Err(daemonError())
+    if !relay.SendToken(fd, true) {
+        linux.CloseDescriptor(fd)
+        return .Err(daemonError())
+    }
+    match openLines(fd) {
+        Some(input): {
+            var client = modelMcp { fd = fd nextID = 0 input = input }
+            const params = "{\"protocolVersion\":\"2025-06-18\"," +
+                "\"capabilities\":{},\"clientInfo\":{" +
+                "\"name\":\"sinty\",\"version\":\"0.1\"}}"
+            const accepted = mcpCall(&client, "initialize", params)
+            match accepted {
+                Ok(_): { return .Ok(client) }
+                Err(problem): {
+                    closeMcp(client)
+                    return .Err(problem)
+                }
+            }
+        }
+        None: {
+            linux.CloseDescriptor(fd)
+            return .Err(daemonError())
+        }
+    }
+}
+
+fn closeMcp(client modelMcp) void {
+    closeLines(client.input)
+    linux.CloseDescriptor(client.fd)
+}
+
+fn sendMcp(fd i32, document String) bool {
+    // SAFETY: the temporary buffer holds every byte in the request.
+    unsafe {
+        const data = terminated(document)
+        if isNull(data) return false
+        const sent = relay.Write(fd, data, len(document))
+        freeText(data)
+        return sent
+    }
+}
+
+fn mcpCall(
+    &client modelMcp,
+    method String,
+    params String
+) Result<String, String> {
+    client.nextID += 1
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":" +
+        format.I64(client.nextID) + ",\"method\":" + agent.Quote(method) +
+        ",\"params\":" + params + "}\n"
+    if !sendMcp(client.fd, request) return .Err(daemonError())
+    const response = inputLine(&client.input) else {
+        return .Err(daemonError())
+    }
+    match response {
+        Some(line): mcpResult(line)
+        None: .Err(daemonError())
+    }
+}
+
+fn mcpResult(line String) Result<String, String> {
+    const decoder = agent.ReadDocument(line) else { return .Err(daemonError()) }
+    const result = agent.Member(decoder, decoder.Root(), "result") else {
+        return .Err(daemonError())
+    }
+    .Ok(agent.RawOf(decoder, result))
+}
+
+fn mcpTool(
+    &client modelMcp,
+    name String,
+    arguments String
+) Result<String, String> {
+    const params = "{\"name\":" + agent.Quote(name) +
+        ",\"arguments\":" + arguments + "}"
+    const response = mcpCall(&client, "tools/call", params) else problem {
+        return .Err(problem)
+    }
+    const decoder = agent.ReadDocument(response) else {
+        return .Err(daemonError())
+    }
+    const content = agent.Member(decoder, decoder.Root(), "content") else {
+        return .Err(daemonError())
+    }
+    if !agent.IsList(decoder, content) return .Err(daemonError())
+    var items = decoder.Items(content)
+    if !items.Next(decoder) return .Err(daemonError())
+    const output = agent.Member(decoder, items.Value, "text") else {
+        return .Err(daemonError())
+    }
+    const value = agent.TextOf(decoder, output) else {
+        return .Err(daemonError())
+    }
+    .Ok(value)
+}
+
+fn providerWindows() String {
+    const opened = openMcp() else { return "" }
+    var client = opened
+    const params = "{\"name\":\"windows_list\",\"arguments\":{}}"
+    const response = mcpCall(&client, "tools/call", params)
+    closeMcp(client)
+    const result = response else { return "" }
+    renderVisibleWindows(result)
+}

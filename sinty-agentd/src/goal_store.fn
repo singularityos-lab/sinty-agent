@@ -1,0 +1,256 @@
+package main
+
+import gojson
+import sinty.agent
+import std.collections
+import std.format
+import std.text
+import texts
+
+struct goalRecord {
+    id String
+    title String
+    objective String
+    every i64
+    until String
+    deadline i64
+    status String
+    result String
+    created i64
+    lastStart i64
+    lastEnd i64
+    turns i64
+    failures i64
+    lastSaid String
+    notes texts.List
+}
+
+fn newGoal(id String, objective String) goalRecord {
+    goalRecord {
+        id = text.Copy(id) title = "" objective = text.Copy(objective)
+        every = 0 until = "" deadline = 0 status = "active" result = ""
+        created = 0 lastStart = 0 lastEnd = 0 turns = 0 failures = 0
+        lastSaid = "" notes = texts.NewList()
+    }
+}
+
+fn goalStore(directory String) String {
+    directory + "/goals.json"
+}
+
+fn goalNow() i64 {
+    realClock() / 1000000
+}
+
+fn loadGoals(path String) own collections.Queue<goalRecord> {
+    var goals = collections.NewQueue<goalRecord>()
+    const decoder = agent.ReadDocument(readWorkFile(path, "[]")) else {
+        return goals
+    }
+    const root = decoder.Root()
+    if !agent.IsList(decoder, root) return goals
+    var items = decoder.Items(root)
+    while items.Next(decoder) {
+        const goal = readGoal(decoder, items.Value) else {
+            discard goals
+            return collections.NewQueue<goalRecord>()
+        }
+        goals.Enqueue($goal)
+    }
+    goals
+}
+
+fn goalInteger(decoder gojson.Decoder, object gojson.Value, key String)
+Result<i64, String> {
+    const value = agent.Member(decoder, object, key) else { return .Ok(0) }
+    agent.IntegerOf(decoder, value)
+}
+
+fn goalText(
+    decoder gojson.Decoder,
+    object gojson.Value,
+    key String
+) Result<String, String> {
+    agent.OptionalText(decoder, object, key, "")
+}
+
+fn readGoal(decoder gojson.Decoder, object gojson.Value)
+Result<goalRecord, String> {
+    const key = agent.Member(decoder, object, "id") else why {
+        return .Err(why)
+    }
+    const id = agent.TextOf(decoder, key) else why { return .Err(why) }
+    const objective = goalText(decoder, object, "goal") else why {
+        return .Err(why)
+    }
+    var goal = newGoal(id, objective)
+    const populated = readGoalDetails(&goal, decoder, object) else why {
+        return .Err(why)
+    }
+    discard populated
+    const history = readGoalHistory(&goal, decoder, object) else why {
+        return .Err(why)
+    }
+    discard history
+    .Ok(goal)
+}
+
+fn readGoalDetails(
+    &goal goalRecord,
+    decoder gojson.Decoder,
+    object gojson.Value
+) Result<bool, String> {
+    const title = goalText(decoder, object, "title") else why {
+        return .Err(why)
+    }
+    const until = goalText(decoder, object, "until") else why {
+        return .Err(why)
+    }
+    const result = goalText(decoder, object, "result") else why {
+        return .Err(why)
+    }
+    const status = agent.OptionalText(decoder, object, "status", "active")
+    else why { return .Err(why) }
+    const every = goalInteger(decoder, object, "every_minutes") else why {
+        return .Err(why)
+    }
+    const deadline = goalInteger(decoder, object, "until_time") else why {
+        return .Err(why)
+    }
+    const created = goalInteger(decoder, object, "created") else why {
+        return .Err(why)
+    }
+    goal.title = title
+    goal.until = until
+    goal.result = result
+    goal.status = status
+    goal.every = every
+    goal.deadline = deadline
+    goal.created = created
+    .Ok(true)
+}
+
+fn readGoalHistory(
+    &goal goalRecord,
+    decoder gojson.Decoder,
+    object gojson.Value
+) Result<bool, String> {
+    const lastStart = goalInteger(decoder, object, "last_start") else why {
+        return .Err(why)
+    }
+    const lastEnd = goalInteger(decoder, object, "last_end") else why {
+        return .Err(why)
+    }
+    const turns = goalInteger(decoder, object, "turns") else why {
+        return .Err(why)
+    }
+    const failures = goalInteger(decoder, object, "failures") else why {
+        return .Err(why)
+    }
+    const lastSaid = goalText(decoder, object, "last_said") else why {
+        return .Err(why)
+    }
+    const notes = readGoalNotes(decoder, object) else why { return .Err(why) }
+    goal.lastStart = lastStart
+    goal.lastEnd = lastEnd
+    goal.turns = turns
+    goal.failures = failures
+    goal.lastSaid = lastSaid
+    goal.notes = notes
+    .Ok(true)
+}
+
+fn readGoalNotes(decoder gojson.Decoder, object gojson.Value)
+Result<texts.List, String> {
+    var notes = texts.NewList()
+    const value = agent.Member(decoder, object, "notes") else {
+        return .Ok(notes)
+    }
+    if !agent.IsList(decoder, value) return .Err("notes are not a list")
+    var items = decoder.Items(value)
+    while items.Next(decoder) {
+        const note = items.Value
+        if !agent.IsObject(decoder, note) return .Err("not a note")
+        const time = goalInteger(decoder, note, "time") else why {
+            return .Err(why)
+        }
+        const body = goalText(decoder, note, "text") else why {
+            return .Err(why)
+        }
+        notes.Append(goalNoteJson(time, body))
+    }
+    .Ok(notes)
+}
+
+fn goalNoteJson(time i64, body String) String {
+    "{\"time\":" + format.I64(time) + ",\"text\":" + agent.Quote(body) + "}"
+}
+
+fn goalJson(goal goalRecord, noteLimit i32) String {
+    var out = text.NewBuilder()
+    putIntent(&out, "{\"id\":" + agent.Quote(goal.id))
+    putIntent(&out, ",\"title\":" + agent.Quote(goal.title))
+    putIntent(&out, ",\"goal\":" + agent.Quote(goal.objective))
+    putIntent(&out, ",\"every_minutes\":" + format.I64(goal.every))
+    putIntent(&out, ",\"until\":" + agent.Quote(goal.until))
+    putIntent(&out, ",\"until_time\":" + format.I64(goal.deadline))
+    putIntent(&out, ",\"status\":" + agent.Quote(goal.status))
+    putIntent(&out, ",\"result\":" + agent.Quote(goal.result))
+    putIntent(&out, ",\"created\":" + format.I64(goal.created))
+    putIntent(&out, ",\"last_start\":" + format.I64(goal.lastStart))
+    putIntent(&out, ",\"last_end\":" + format.I64(goal.lastEnd))
+    putIntent(&out, ",\"turns\":" + format.I64(goal.turns))
+    putIntent(&out, ",\"failures\":" + format.I64(goal.failures))
+    putIntent(&out, ",\"last_said\":" + agent.Quote(goal.lastSaid))
+    const notes = lastGoalNotes(goal.notes, noteLimit)
+    putIntent(&out, ",\"notes\":" + workList(notes) + "}")
+    const written = out.Finish() else { return "{}" }
+    written
+}
+
+fn lastGoalNotes(prior texts.List, keep i32) texts.List {
+    var kept = texts.NewList()
+    var index = prior.Len() - keep
+    if index < 0 { index = 0 }
+    while index < prior.Len() {
+        kept.Append(prior.At(index))
+        index += 1
+    }
+    kept
+}
+
+fn shortGoalText(value String, limit u64) String {
+    if text.ByteLen(value) <= limit return text.Copy(value)
+    var end = limit
+    while end > 0 {
+        const code = texts.ByteAt(value, end)
+        if code < 128 || code >= 192 { break }
+        end -= 1
+    }
+    texts.Slice(value, 0, end)
+}
+
+fn recoverGoals(directory String) void {
+    const path = goalStore(directory)
+    var goals = loadGoals(path)
+    var items = texts.NewList()
+    var dirty = false
+    const now = goalNow()
+    while true {
+        match goals.Dequeue() {
+            Some(row): {
+                var goal = row
+                if goal.status == "active" && goal.turns != 0 &&
+                    goal.lastEnd < goal.lastStart {
+                    goal.lastEnd = now
+                    goal.lastSaid = "the turn was cut short when the agent " +
+                        "stopped"
+                    dirty = true
+                }
+                items.Append(goalJson(goal, goal.notes.Len()))
+            }
+            None: { break }
+        }
+    }
+    if dirty { discard writeWorkList(path, items) }
+}

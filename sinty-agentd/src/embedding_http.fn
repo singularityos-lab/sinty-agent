@@ -1,0 +1,111 @@
+package main
+
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn embeddingClient() *void as g_socket_client_new
+extern c fn embeddingTimeout(client *void, seconds u32) void
+as g_socket_client_set_timeout
+extern c fn embeddingProxy(client *void, enabled i32) void
+as g_socket_client_set_enable_proxy
+extern c fn connectEmbeddingAsync(
+    client *void,
+    host *const u8,
+    port u16,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as g_socket_client_connect_to_host_async
+extern c fn finishEmbeddingConnect(client *void, result *void, errorOut *void)
+*void as g_socket_client_connect_to_host_finish
+extern c fn embeddingInput(connection *void) *void
+as g_io_stream_get_input_stream
+extern c fn embeddingOutput(connection *void) *void
+as g_io_stream_get_output_stream
+extern c fn retainEmbeddingStream(stream *void) *void as g_object_ref
+
+fn startEmbeddingPost(body String) Result<*WebFetchSlot, String> {
+    const request = "POST /api/embed HTTP/1.1\r\n" +
+        "Host: 127.0.0.1\r\nContent-Type: application/json\r\n" +
+        "Content-Length: " + format.U64(text.ByteLen(body)) +
+        "\r\nConnection: close\r\n\r\n" + body
+    // SAFETY: the slot retains the request and its cancellable through GIO.
+    unsafe {
+        const slot = newStreamSlot(67108865)
+        if isNull(slot) { return .Err("could not start embedding request") }
+        (*slot).Request = daemonCString(request)
+        (*slot).RequestSize = len(request)
+        (*slot).Session = embeddingClient()
+        if isNull((*slot).Request) || isNull((*slot).Session) {
+            releaseWebFetch(slot)
+            return .Err("could not start embedding request")
+        }
+        embeddingTimeout((*slot).Session, 60)
+        embeddingProxy((*slot).Session, 0)
+        connectEmbeddingAsync((*slot).Session, cString("127.0.0.1"), 11434,
+            (*slot).Cancel, onEmbeddingConnected, slot)
+        return .Ok(slot)
+    }
+}
+
+extern c fn onEmbeddingConnected(client *void, result *void, data *void) void
+as sinty_agentd_embedding_connected {
+    // SAFETY: the daemon holds the slot until the connect callback returns.
+    unsafe {
+        const slot = webSlot(data)
+        (*slot).Connection = finishEmbeddingConnect(client, result,
+            null<*void>())
+        if isNull((*slot).Connection) {
+            (*slot).Ready = -1
+            return
+        }
+        const output = embeddingOutput((*slot).Connection)
+        writeWebAsync(output, (*slot).Request,
+            (*slot).RequestSize, 0, (*slot).Cancel,
+            onEmbeddingWritten, slot)
+    }
+}
+
+extern c fn onEmbeddingWritten(stream *void, result *void, data *void) void
+as sinty_agentd_embedding_written {
+    // SAFETY: the slot still owns the connection and the write has finished.
+    unsafe {
+        const slot = webSlot(data)
+        const none = null<*void>()
+        if finishWebWrite(stream, result, none, none) == 0 {
+            (*slot).Ready = -1
+            return
+        }
+        const input = embeddingInput((*slot).Connection)
+        (*slot).Stream = retainEmbeddingStream(input)
+        continueWebRead(slot)
+    }
+}
+
+fn embeddingPostResult(handle *void) String {
+    if isNull(handle) return ""
+    const slot = webSlot(handle)
+    // SAFETY: the completed slot owns the byte array until it is copied.
+    unsafe {
+        if (*slot).Ready != 1 return ""
+        const buffer = pointerCast<*WebBuffer>((*slot).Body)
+        const size = u64.From((*buffer).Count)
+        if size == 0 || size > 67108864 return ""
+        const body = bytes.CopyFromRaw((*buffer).Data, size) else { return "" }
+        const raw = body.Text() else { return "" }
+        return embeddingReplyBody(raw)
+    }
+}
+
+fn embeddingReplyBody(response String) String {
+    if !text.StartsWith(response, "HTTP/1.1 200 ") &&
+        !text.StartsWith(response, "HTTP/1.0 200 ") {
+        return ""
+    }
+    match text.Find(response, "\r\n\r\n") {
+        Some(at): texts.Slice(response, at + 4, text.ByteLen(response))
+        None: ""
+    }
+}

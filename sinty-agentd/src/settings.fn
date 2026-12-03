@@ -1,0 +1,197 @@
+package main
+
+import sinty.agent
+import std.text
+
+extern c fn schemaSource() *void as g_settings_schema_source_get_default
+extern c fn schemaLookup(source *void, name *const u8, recursive i32) *void
+as g_settings_schema_source_lookup
+extern c fn releaseSchema(schema *void) void as g_settings_schema_unref
+extern c fn schemaHasKey(schema *void, key *const u8) i32
+as g_settings_schema_has_key
+extern c fn schemaGetKey(schema *void, key *const u8) *void
+as g_settings_schema_get_key
+extern c fn keyType(key *void) *const void
+as g_settings_schema_key_get_value_type
+extern c fn releaseKey(key *void) void as g_settings_schema_key_unref
+extern c fn schemaKeys(schema *void) *void as g_settings_schema_list_keys
+extern c fn joinKeys(separator *const u8, keys *void) *u8 as g_strjoinv
+extern c fn freeKeys(keys *void) void as g_strfreev
+extern c fn schemaPath(schema *void) *const u8 as g_settings_schema_get_path
+extern c fn createSettings(schema *void, backend *void, path *const u8) *void
+as g_settings_new_full
+extern c fn getValue(settings *void, key *const u8) *void
+as g_settings_get_value
+extern c fn setValue(settings *void, key *const u8, value *void) i32
+as g_settings_set_value
+extern c fn variantPrint(value *void, annotate i32) *u8 as g_variant_print
+extern c fn ownVariant(value *void) *void as g_variant_take_ref
+extern c fn releaseVariant(value *void) void as g_variant_unref
+extern c fn syncSettings() void as g_settings_sync
+
+extern c fn parseSettingVariant(
+    kind *const void,
+    source *const u8,
+    limit *const u8,
+    trailing *void,
+    &failure GioFailure
+) *void as g_variant_parse
+
+struct settingKey {
+    schema String
+    path String
+    key String
+}
+
+fn settingSchema(name String) *void {
+    // SAFETY: source is borrowed from GLib and lookup borrows the name.
+    unsafe {
+        const source = schemaSource()
+        if isNull(source) return null<*void>()
+        const written = daemonCString(name)
+        if isNull(written) return null<*void>()
+        const schema = schemaLookup(source, written, 1)
+        nativeFree(written)
+        return schema
+    }
+}
+
+fn settingsFor(schema *void, location String) *void {
+    // SAFETY: the live schema owns its path; GSettings copies the path.
+    unsafe {
+        const fixed = nativeText(schemaPath(schema))
+        if location == "" {
+            if fixed == "" return null<*void>()
+            return createSettings(schema, null<*void>(), null<*const u8>())
+        }
+        if !validSettingPath(location, fixed) return null<*void>()
+        const written = daemonCString(location)
+        if isNull(written) return null<*void>()
+        const settings = createSettings(schema, null<*void>(), written)
+        nativeFree(written)
+        return settings
+    }
+}
+
+fn validSettingPath(location String, fixed String) bool {
+    if fixed != "" return fixed == location
+    text.StartsWith(location, "/") && text.EndsWith(location, "/") &&
+        !text.Contains(location, "//")
+}
+
+fn readSettingAt(schema *void, name settingKey) agent.Outcome {
+    // SAFETY: schema stays alive and GLib owns each value until unref.
+    unsafe {
+        const key = daemonCString(name.key)
+        if isNull(key) return agent.Failure("out of memory")
+        if schemaHasKey(schema, key) == 0 {
+            nativeFree(key)
+            return agent.Failure("no such key")
+        }
+        const settings = settingsFor(schema, name.path)
+        if isNull(settings) {
+            nativeFree(key)
+            return agent.Failure("invalid settings path")
+        }
+        const value = getValue(settings, key)
+        nativeFree(key)
+        const rendered = variantPrint(value, 0)
+        const outcome = agent.Done(nativeText(rendered))
+        nativeFree(rendered)
+        releaseVariant(value)
+        releaseFile(settings)
+        return outcome
+    }
+}
+
+fn listSettingKeys(schema *void) agent.Outcome {
+    // SAFETY: g_strjoinv borrows the terminated string array.
+    unsafe {
+        const separator = daemonCString(",")
+        if isNull(separator) return agent.Failure("out of memory")
+        const keys = schemaKeys(schema)
+        const joined = joinKeys(separator, keys)
+        const outcome = agent.Done(nativeText(joined))
+        nativeFree(joined)
+        freeKeys(keys)
+        nativeFree(separator)
+        return outcome
+    }
+}
+
+fn readSetting(name settingKey, list bool) agent.Outcome {
+    // SAFETY: the lookup returns a full reference to the schema.
+    unsafe {
+        const schema = settingSchema(name.schema)
+        if isNull(schema) return agent.Failure("no such schema")
+        if list {
+            const outcome = listSettingKeys(schema)
+            releaseSchema(schema)
+            return outcome
+        }
+        const outcome = readSettingAt(schema, name)
+        releaseSchema(schema)
+        return outcome
+    }
+}
+
+fn parseSetting(key *void, source String) Result<*void, String> {
+    // SAFETY: variant parsing borrows the key type and the input string.
+    unsafe {
+        const value = daemonCString(source)
+        if isNull(value) return .Err("out of memory")
+        var failure = GioFailure { Error = null<*GioError>() }
+        const parsed = parseSettingVariant(keyType(key), value,
+            null<*const u8>(), null<*void>(), &failure)
+        nativeFree(value)
+        if !isNull(parsed) return .Ok(ownVariant(parsed))
+        if isNull(failure.Error) return .Err("could not parse value")
+        const problem = nativeText((*failure.Error).Message)
+        freeGioError(failure.Error)
+        return .Err(problem)
+    }
+}
+
+fn writeSettingValue(
+    schema *void,
+    key *const u8,
+    name settingKey,
+    source String
+) agent.Outcome {
+    // SAFETY: schema and key are borrowed for this call.
+    unsafe {
+        if schemaHasKey(schema, key) == 0 return agent.Failure("no such key")
+        const definition = schemaGetKey(schema, key)
+        const parsed = parseSetting(definition, source)
+        releaseKey(definition)
+        const value = parsed else problem { return agent.Failure(problem) }
+        const settings = settingsFor(schema, name.path)
+        if isNull(settings) {
+            releaseVariant(value)
+            return agent.Failure("invalid settings path")
+        }
+        const written = setValue(settings, key, value)
+        releaseVariant(value)
+        releaseFile(settings)
+        if written == 0 return agent.Failure("this key cannot be written")
+        syncSettings()
+        return agent.Done("changed")
+    }
+}
+
+fn writeSetting(name settingKey, source String) agent.Outcome {
+    // SAFETY: name and key are held while GLib reads them.
+    unsafe {
+        const schema = settingSchema(name.schema)
+        if isNull(schema) return agent.Failure("no such schema")
+        const key = daemonCString(name.key)
+        if isNull(key) {
+            releaseSchema(schema)
+            return agent.Failure("out of memory")
+        }
+        const outcome = writeSettingValue(schema, key, name, source)
+        nativeFree(key)
+        releaseSchema(schema)
+        return outcome
+    }
+}

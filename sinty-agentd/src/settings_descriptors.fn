@@ -1,0 +1,304 @@
+package main
+
+import gojson
+import sinty.agent
+import std.fs
+import std.text
+import texts
+
+extern c fn schemaSourceLists(
+    source *void,
+    recursive i32,
+    &fixed SchemaListSlot,
+    &relocatable SchemaListSlot
+) void as g_settings_schema_source_list_schemas
+extern c fn userDataDirectory() *const u8 as g_get_user_data_dir
+extern c fn systemDataDirectories() *const *const u8
+as g_get_system_data_dirs
+extern c fn openDescriptorDirectory(path *const u8, flags u32, error *void)
+*void as g_dir_open
+extern c fn nextDescriptorName(directory *void) *const u8 as g_dir_read_name
+extern c fn closeDescriptorDirectory(directory *void) void as g_dir_close
+
+// Output slot filled by GSettings with an owned strv.
+struct SchemaListSlot {
+    // Zero-terminated list of schema names.
+    Entries *void
+}
+
+struct descriptorWriter {
+    out own text.Builder
+    first bool
+}
+
+fn startDescriptorList() descriptorWriter {
+    var writer = descriptorWriter { out = text.NewBuilder() first = true }
+    putIntent(&writer.out, "[")
+    writer
+}
+
+fn finishDescriptorList(&writer descriptorWriter) agent.Outcome {
+    putIntent(&writer.out, "]")
+    finishIndexedJson(&writer.out)
+}
+
+fn settingsSchemas(args gojson.Decoder) agent.Outcome {
+    const query = argumentOrEmpty(args, "query")
+    // SAFETY: the two returned arrays are owned zero-terminated strvs.
+    unsafe {
+        const source = schemaSource()
+        if isNull(source) return agent.Failure("no settings on this system")
+        var fixed = SchemaListSlot { Entries = null<*void>() }
+        var relocatable = SchemaListSlot { Entries = null<*void>() }
+        schemaSourceLists(source, 1, &fixed, &relocatable)
+        const result = knownSchemas(fixed.Entries, query)
+        freeKeys(fixed.Entries)
+        freeKeys(relocatable.Entries)
+        return result
+    }
+}
+
+fn knownSchemas(fixed *void, query String) agent.Outcome {
+    var writer = startDescriptorList()
+    const names = joinedSchemas(fixed)
+    var index = 0
+    while index < names.Len() {
+        const schema = names.At(index)
+        if query == "" || text.Contains(schema, query) {
+            appendDescriptorName(&writer, schema)
+        }
+        index += 1
+    }
+    finishDescriptorList(&writer)
+}
+
+fn joinedSchemas(fixed *void) texts.List {
+    // SAFETY: g_strjoinv borrows the schema vector.
+    unsafe {
+        if isNull(fixed) return texts.NewList()
+        const joined = joinKeys(cString("\n"), fixed)
+        const names = texts.Lines(nativeText(joined))
+        nativeFree(joined)
+        return names
+    }
+}
+
+fn descriptorDirectories() texts.List {
+    var directories = texts.NewList()
+    const suffix = "/singularity/app-settings"
+    // SAFETY: the process-wide GLib directories remain readable here.
+    unsafe {
+        const user = nativeText(userDataDirectory()) + suffix
+        directories.Append($user)
+        const system = systemDataDirectories()
+        if isNull(system) return directories
+        var index usize = 0
+        while !isNull(*(system + index)) {
+            const directory = nativeText(*(system + index)) + suffix
+            directories.Append($directory)
+            index += 1
+        }
+        return directories
+    }
+}
+
+fn appendDescriptorName(&writer descriptorWriter, name String) void {
+    if !writer.first { putIntent(&writer.out, ",") }
+    writer.first = false
+    putIntent(&writer.out, agent.Quote(name))
+}
+
+fn readDescriptorNames(&writer descriptorWriter, path String) void {
+    // SAFETY: the GDir owns each entry name until the next read.
+    unsafe {
+        const name = daemonCString(path)
+        if isNull(name) return
+        const directory = openDescriptorDirectory(name, 0, null<*void>())
+        nativeFree(name)
+        if isNull(directory) return
+        while true {
+            const raw = nextDescriptorName(directory)
+            if isNull(raw) break
+            const entry = nativeText(raw)
+            if text.EndsWith(entry, ".json") {
+                const stem = texts.Slice(entry, 0, text.ByteLen(entry) - 5)
+                appendDescriptorName(&writer, stem)
+            }
+        }
+        closeDescriptorDirectory(directory)
+    }
+}
+
+fn listAppSettings(directories texts.List) agent.Outcome {
+    var writer = startDescriptorList()
+    var index = 0
+    while index < directories.Len() {
+        readDescriptorNames(&writer, directories.At(index))
+        index += 1
+    }
+    finishDescriptorList(&writer)
+}
+
+fn appSettings(args gojson.Decoder) agent.Outcome {
+    const directories = descriptorDirectories()
+    match argumentText(args, "app") {
+        Some(app): loadAppSettings(directories, app)
+        None: listAppSettings(directories)
+    }
+}
+
+fn loadAppSettings(directories texts.List, app String) agent.Outcome {
+    if text.Contains(app, "/") || text.Contains(app, "\0") {
+        return agent.Failure("bad app id")
+    }
+    var index = 0
+    while index < directories.Len() {
+        const file = directories.At(index) + "/" + app + ".json"
+        match fs.ReadBytesSync(file, frameLimit()) {
+            Ok(data): {
+                const raw = data.Text() else {
+                    return agent.Failure("broken descriptor")
+                }
+                return renderAppSettings(raw)
+            }
+            Err(_): {}
+        }
+        index += 1
+    }
+    agent.Failure("this application has no settings page")
+}
+
+fn descriptorKey(
+    record gojson.Decoder,
+    value gojson.Value,
+    defaultSchema Option<gojson.Value>
+) Result<settingKey, String> {
+    const field = agent.Member(record, value, "key") else why {
+        return .Err(why)
+    }
+    const key = agent.TextOf(record, field) else why { return .Err(why) }
+    const ownSchema = agent.Member(record, value, "schema-id")
+    const rootSchema = match ownSchema {
+        Ok(found): found
+        Err(_): {
+            match defaultSchema {
+                Some(found): {
+                    return descriptorSchema(record, value, key, found)
+                }
+                None: { return .Err("no schema") }
+            }
+        }
+    }
+    descriptorSchema(record, value, key, rootSchema)
+}
+
+fn descriptorSchema(
+    record gojson.Decoder,
+    value gojson.Value,
+    key String,
+    schema gojson.Value
+) Result<settingKey, String> {
+    const name = agent.TextOf(record, schema) else why { return .Err(why) }
+    const location = indexString(record, value, "path")
+    const path = match location {
+        Ok(found): found
+        Err(_): ""
+    }
+    .Ok(settingKey { schema = name path = path key = text.Copy(key) })
+}
+
+fn enrichedSetting(
+    record gojson.Decoder,
+    value gojson.Value,
+    defaultSchema Option<gojson.Value>
+) String {
+    const key = descriptorKey(record, value, defaultSchema) else {
+        return compactAppValue(record, value)
+    }
+    const current = readSetting(key, false)
+    if current.Failed return compactAppValue(record, value)
+    enrichedSettingObject(record, value, key.schema, current.Text)
+}
+
+fn enrichedSettingObject(
+    record gojson.Decoder,
+    value gojson.Value,
+    schema String,
+    current String
+) String {
+    var out = "{"
+    var schemaSeen = false
+    var valueSeen = false
+    var first = true
+    var fields = record.Members(value)
+    while fields.Next(record) {
+        if !first { out += "," }
+        first = false
+        out += agent.Quote(fields.Key) + ":"
+        if fields.Key == "value" {
+            valueSeen = true
+            out += agent.Quote(current)
+            continue
+        }
+        if fields.Key == "schema" {
+            schemaSeen = true
+            out += agent.Quote(schema)
+            continue
+        }
+        out += compactAppValue(record, fields.Value)
+    }
+    if !valueSeen { out += ",\"value\":" + agent.Quote(current) }
+    if !schemaSeen { out += ",\"schema\":" + agent.Quote(schema) }
+    out + "}"
+}
+
+fn enrichedSettingsList(
+    record gojson.Decoder,
+    list gojson.Value,
+    defaultSchema Option<gojson.Value>
+) String {
+    var out = "["
+    var first = true
+    var items = record.Items(list)
+    while items.Next(record) {
+        if !first { out += "," }
+        first = false
+        out += enrichedSetting(record, items.Value, defaultSchema)
+    }
+    out + "]"
+}
+
+fn renderAppSettings(raw String) agent.Outcome {
+    const record = agent.ReadDocument(raw) else {
+        return agent.Failure("broken descriptor")
+    }
+    const root = record.Root()
+    if !agent.IsObject(record, root) return agent.Failure("broken descriptor")
+    const list = agent.Member(record, root, "settings") else {
+        return agent.Failure("no settings")
+    }
+    match record.Kind(list) {
+        List: {}
+        _: { return agent.Failure("broken descriptor") }
+    }
+    const schema Option<gojson.Value> = match agent.Member(
+        record, root, "schema-id") {
+        Ok(found): .Some(found)
+        Err(_): .None
+    }
+    const settings = enrichedSettingsList(record, list, schema)
+    var out = "{"
+    var first = true
+    var fields = record.Members(root)
+    while fields.Next(record) {
+        if !first { out += "," }
+        first = false
+        out += agent.Quote(fields.Key) + ":"
+        if fields.Key == "settings" {
+            out += settings
+        } else {
+            out += compactAppValue(record, fields.Value)
+        }
+    }
+    agent.Done(out + "}")
+}

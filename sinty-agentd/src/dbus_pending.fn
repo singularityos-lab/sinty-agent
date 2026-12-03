@@ -1,0 +1,449 @@
+package main
+
+import busservice
+import gojson
+import sinty.agent
+import std.collections
+import std.text
+
+extern c fn newBusCancel() *void as g_cancellable_new
+extern c fn cancelGioBus(value *void) void as g_cancellable_cancel
+extern c fn nextGioEvent(context *void, wait i32) i32
+as g_main_context_iteration
+extern c fn getGioBus(
+    kind i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as g_bus_get
+extern c fn finishGioBus(result *void, &error GioFailure)
+*void as g_bus_get_finish
+extern c fn asyncGioCall(
+    connection *void,
+    name *const u8,
+    path *const u8,
+    interfaceName *const u8,
+    method *const u8,
+    arguments *void,
+    replyType *const u8,
+    flags i32,
+    milliseconds i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as g_dbus_connection_call
+extern c fn finishGioCall(connection *void, result *void, &error GioFailure)
+*void as g_dbus_connection_call_finish
+
+// Native storage retained until GIO posts completion to the daemon.
+struct BusCallSlot {
+    // Owned destination string.
+    Name *u8
+    // Owned object path.
+    Path *u8
+    // Owned interface name.
+    Interface *u8
+    // Owned method name.
+    Member *u8
+    // Full reference to the optional input tuple.
+    Parameters *void
+    // Optional static reply signature.
+    Signature *const u8
+    // Owned connection, reused during service introspection.
+    Connection *void
+    // Cancellable shared by bus lookup and method call.
+    Cancel *void
+    // Owned reply tuple or null on failure.
+    Reply *void
+    // Owned GError or null on success.
+    Problem *void
+    // Method timeout in milliseconds.
+    Timeout i32
+    // Pending (0), reply (1), lookup failure (2), or connected (3).
+    Ready i32
+}
+
+enum busReplyFormat {
+    Typed
+    Nearby(nearbyReply)
+    InventoryNames(serviceList)
+    InventoryTree(serviceTree)
+    AccessibilityTree
+    Command
+}
+
+struct pendingBusCall {
+    slot *BusCallSlot
+    request toolPermission
+    verdict String
+    format busReplyFormat
+    cancelled bool
+}
+
+fn deferredBusTool(name String) bool {
+    name == "dbus_call" || name == "devices" || name == "services_list" ||
+        name == "ui_tree" || name == "shell_run" || name == "host_run"
+}
+
+fn startBusTool(
+    &state controlService,
+    request toolPermission,
+    verdict String
+) Result<void, String> {
+    const data = agent.ReadDocument(request.args) else {
+        return .Err("invalid arguments")
+    }
+    if request.name == "shell_run" || request.name == "host_run" {
+        return startCommandTool(&state, request, verdict, data)
+    }
+    if request.name == "ui_tree" {
+        return startAccessibilityTree(&state, request, verdict, data)
+    }
+    if request.name == "devices" {
+        return startNearbyBus(&state, request, verdict, data)
+    }
+    if request.name == "services_list" {
+        return startServiceInventory(&state, request, verdict, data)
+    }
+    const call = typedBusTarget(data) else why { return .Err(why) }
+    const slot = newBusCallSlot(call) else why { return .Err(why) }
+    const tuple = fillTypedParameters(slot, data)
+    tuple else why {
+        releaseBusCall(slot)
+        return .Err(why)
+    }
+    queueBusCall(&state, call.bus, slot, request, verdict, .Typed)
+    .Ok
+}
+
+fn queueBusCall(
+    &state controlService,
+    bus i32,
+    slot *BusCallSlot,
+    request toolPermission,
+    verdict String,
+    $format busReplyFormat
+) void {
+    // SAFETY: the queue holds the slot until the callbacks mark it ready.
+    unsafe {
+        getGioBus(bus, (*slot).Cancel, onBusConnected, slot)
+    }
+    enqueueBusCall(&state, slot, request, verdict, $format)
+}
+
+fn enqueueBusCall(
+    &state controlService,
+    slot *BusCallSlot,
+    request toolPermission,
+    verdict String,
+    $format busReplyFormat
+) void {
+    state.busCalls.Enqueue(pendingBusCall {
+        slot = slot request = copyToolPermission(request)
+        verdict = text.Copy(verdict) format = $format cancelled = false
+    })
+}
+
+fn fillTypedParameters(slot *BusCallSlot, args gojson.Decoder)
+Result<void, String> {
+    match argumentText(args, "args") {
+        Some(raw): {
+            const tuple = parseBusTuple(raw) else why { return .Err(why) }
+            setBusParameters(slot, tuple)
+        }
+        None: {}
+    }
+    .Ok
+}
+
+fn setBusParameters(slot *BusCallSlot, tuple *void) void {
+    // SAFETY: the slot keeps a full reference until GIO completes.
+    unsafe { (*slot).Parameters = ownVariant(tuple) }
+}
+
+fn newBusCallSlot(call typedCall)
+Result<*BusCallSlot, String> {
+    // SAFETY: GLib allocation aligns and zeroes the checked C layout.
+    unsafe {
+        const slot = newBusLookup() else why { return .Err(why) }
+        const prepared = fillBusCallSlot(slot, call)
+        prepared else why {
+            releaseBusCall(slot)
+            return .Err(why)
+        }
+        return .Ok(slot)
+    }
+}
+
+fn newBusLookup() Result<*BusCallSlot, String> {
+    // SAFETY: the allocator supplies a zeroed native slot.
+    unsafe {
+        const memory = nativeAllocate(sizeOf<BusCallSlot>())
+        if isNull(memory) return .Err("out of memory")
+        const slot = pointerCast<*BusCallSlot>(memory)
+        (*slot).Cancel = newBusCancel()
+        if isNull((*slot).Cancel) {
+            nativeFree(slot)
+            return .Err("out of memory")
+        }
+        return .Ok(slot)
+    }
+}
+
+fn fillBusCallSlot(slot *BusCallSlot, call typedCall)
+Result<void, String> {
+    // SAFETY: no callback has started and slot owns each native allocation.
+    unsafe {
+        (*slot).Name = daemonCString(call.target.name)
+        (*slot).Path = daemonCString(call.target.path)
+        (*slot).Interface = daemonCString(call.target.interfaceName)
+        (*slot).Member = daemonCString(call.method)
+        (*slot).Timeout = call.milliseconds
+        const validation = validateBusCallSlot(slot)
+        validation else why { return .Err(why) }
+        return .Ok
+    }
+}
+
+fn validateBusCallSlot(slot *BusCallSlot) Result<void, String> {
+    // SAFETY: validation only borrows NUL-terminated buffers from the slot.
+    unsafe {
+        const name = (*slot).Name
+        const path = (*slot).Path
+        const iface = (*slot).Interface
+        const member = (*slot).Member
+        if isNull(name) || isNull(path) || isNull(iface) || isNull(member) {
+            return .Err("out of memory")
+        }
+        if validBusName(name) == 0 return .Err("invalid bus name")
+        if validAccessiblePath(path) == 0 return .Err("invalid object path")
+        if validInterfaceName(iface) == 0 {
+            return .Err("invalid interface name")
+        }
+        if validMemberName(member) == 0 return .Err("invalid method name")
+        return .Ok
+    }
+}
+
+extern c fn onBusConnected(_source *void, result *void, data *void) void
+as sinty_bus_connected {
+    // SAFETY: GIO returns to the daemon context and the queue holds the slot.
+    unsafe {
+        const slot = pointerCast<*BusCallSlot>(data)
+        var failure = GioFailure { Error = null<*GioError>() }
+        const connection = finishGioBus(result, &failure)
+        if isNull(connection) {
+            (*slot).Problem = pointerCast<*void>(failure.Error)
+            markBusReady(slot, 2)
+            return
+        }
+        (*slot).Connection = connection
+        if isNull((*slot).Member) {
+            markBusReady(slot, 3)
+            return
+        }
+        sendPendingBusCall(slot)
+    }
+}
+
+fn sendPendingBusCall(slot *BusCallSlot) void {
+    // SAFETY: the queue owns the live connection, input and callback data.
+    unsafe {
+        asyncGioCall((*slot).Connection, (*slot).Name, (*slot).Path,
+            (*slot).Interface, (*slot).Member, (*slot).Parameters,
+            (*slot).Signature, 0, (*slot).Timeout, (*slot).Cancel,
+            onBusReply, slot)
+    }
+}
+
+fn continueBusCall(previous *BusCallSlot, next *BusCallSlot) void {
+    // SAFETY: transfer ownership of the live connection to the next call.
+    unsafe {
+        (*next).Connection = (*previous).Connection
+        const none = null<*void>()
+        (*previous).Connection = none
+        sendPendingBusCall(next)
+    }
+}
+
+extern c fn onBusReply(connection *void, result *void, data *void) void
+as sinty_bus_reply {
+    // SAFETY: GIO completes on the daemon context and stores owned results.
+    unsafe {
+        const slot = pointerCast<*BusCallSlot>(data)
+        var failure = GioFailure { Error = null<*GioError>() }
+        (*slot).Reply = finishGioCall(connection, result, &failure)
+        (*slot).Problem = pointerCast<*void>(failure.Error)
+        markBusReady(slot, 1)
+    }
+}
+
+fn markBusReady(slot *BusCallSlot, status i32) void {
+    // SAFETY: the completion callback owns this state until it returns.
+    unsafe { (*slot).Ready = status }
+}
+
+fn releaseBusCall(slot *BusCallSlot) void {
+    // SAFETY: no callback can access the slot after it completed.
+    unsafe {
+        if !isNull((*slot).Cancel) { releaseFile((*slot).Cancel) }
+        if !isNull((*slot).Connection) { releaseFile((*slot).Connection) }
+        if !isNull((*slot).Parameters) {
+            releaseVariant((*slot).Parameters)
+        }
+        if !isNull((*slot).Reply) { releaseVariant((*slot).Reply) }
+        if !isNull((*slot).Problem) {
+            freeGioError(pointerCast<*GioError>((*slot).Problem))
+        }
+        nativeFree((*slot).Name)
+        nativeFree((*slot).Path)
+        nativeFree((*slot).Interface)
+        nativeFree((*slot).Member)
+        nativeFree(slot)
+    }
+}
+
+fn serviceBusTools(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue
+) void {
+    if state.busCalls.IsEmpty() return
+    pumpBusCalls()
+    var remaining = state.busCalls.Len()
+    while remaining > 0 {
+        match state.busCalls.Dequeue() {
+            Some(item): {
+                if busCallReady(item.slot) {
+                    finishBusTool(&bus, &state, &peers, &queue, $item)
+                } else {
+                    state.busCalls.Enqueue($item)
+                }
+            }
+            None: { break }
+        }
+        remaining -= 1
+    }
+}
+
+fn pumpBusCalls() void {
+    // SAFETY: this is the same context that scheduled the GIO requests.
+    unsafe {
+        var count = 0
+        while count < 64 && nextGioEvent(null<*void>(), 0) != 0 {
+            count += 1
+        }
+    }
+}
+
+fn busCallReady(slot *BusCallSlot) bool {
+    // SAFETY: the slot is owned by the daemon context and is still queued.
+    unsafe { return (*slot).Ready != 0 }
+}
+
+fn finishBusTool(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $item pendingBusCall
+) void {
+    const pendingBusCall { slot, request, verdict, format, cancelled } = $item
+    const result = pendingBusResult(&state, slot, request, verdict,
+        $format, cancelled)
+    releaseBusCall(slot)
+    match result {
+        Some(outcome): {
+            const reply = completeTool(&bus, &state, request.name, request.args,
+                verdict, request.owner, justTool(outcome))
+            finishDeferredTool(&bus, &state, &peers, &queue, request, reply)
+        }
+        None: {}
+    }
+}
+
+fn pendingBusResult(
+    &state controlService,
+    slot *BusCallSlot,
+    request toolPermission,
+    verdict String,
+    $format busReplyFormat,
+    cancelled bool
+) Option<agent.Outcome> {
+    match $format {
+        Typed: .Some(pendingBusOutcome(slot))
+        Nearby(route): .Some(pendingNearbyOutcome(slot, route))
+        InventoryNames(list): .Some(inventoryNamesReply(slot, list, cancelled))
+        AccessibilityTree: .Some(outcomeBusReply(slot, cancelled,
+            "the accessibility request was cancelled",
+            "the accessibility bus is not available"))
+        Command: .Some(outcomeBusReply(slot, cancelled,
+            "the command request was cancelled",
+            "the command could not finish"))
+        InventoryTree(tree): advanceServiceTree(&state, slot, request,
+            verdict, $tree, cancelled)
+    }
+}
+
+fn pendingBusOutcome(slot *BusCallSlot) agent.Outcome {
+    // SAFETY: result and error remain alive until the slot is released.
+    unsafe {
+        if isNull((*slot).Reply) {
+            if isNull((*slot).Problem) return agent.Failure("failed")
+            const failure = pointerCast<*GioError>((*slot).Problem)
+            return agent.Failure(nativeText((*failure).Message))
+        }
+        const printed = variantPrint((*slot).Reply, 1)
+        const output = agent.Done(nativeText(printed))
+        nativeFree(printed)
+        return output
+    }
+}
+
+fn cancelPeerBusCalls(&state controlService, serial u64) void {
+    var count = state.busCalls.Len()
+    while count > 0 {
+        match state.busCalls.Dequeue() {
+            Some(item): {
+                var pending = $item
+                if pending.request.peer == serial {
+                    pending.cancelled = true
+                    cancelBusCall(pending.slot)
+                }
+                state.busCalls.Enqueue($pending)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn cancelBusCall(slot *BusCallSlot) void {
+    // SAFETY: cancellation leaves native storage alive until completion.
+    unsafe {
+        if (*slot).Ready == 0 { cancelGioBus((*slot).Cancel) }
+    }
+}
+
+fn closeBusCalls(&state controlService) void {
+    while !state.busCalls.IsEmpty() {
+        match state.busCalls.Dequeue() {
+            Some(item): {
+                cancelBusCall(item.slot)
+                drainBusCall(item.slot)
+                releaseBusCall(item.slot)
+            }
+            None: { break }
+        }
+    }
+}
+
+fn drainBusCall(slot *BusCallSlot) void {
+    // SAFETY: cancellation still posts completion to the owning context.
+    unsafe {
+        while (*slot).Ready == 0 {
+            discard nextGioEvent(null<*void>(), 1)
+        }
+    }
+}

@@ -1,0 +1,208 @@
+package main
+
+import sinty.agent
+import std.fs
+import std.io
+import std.text
+
+extern c fn realUID() u32 as getuid
+extern c fn effectiveUID() u32 as geteuid
+extern c fn userConfigDirectory() *const u8 as g_get_user_config_dir
+
+fn clientFatal(problem String) i32 {
+    modelStderr("sinty: " + problem + "\n")
+    1
+}
+
+fn clientUsage() i32 {
+    clientFatal("usage: sinty ask [--provider NAME] [--model NAME] " +
+        "[--endpoint URL] [--conversation ID] TEXT\n" +
+        "       sinty check [--provider NAME] [--model NAME] " +
+        "[--endpoint URL]\n" +
+        "       sinty key PROVIDER (reads the key from standard input)\n" +
+        "       sinty acp (an Agent Client Protocol agent on standard input " +
+        "and output)\nproviders: local claude-code codex claude-api ollama")
+}
+
+fn loadProvider() providerConfig {
+    const defaults = providerConfig {
+        provider = "claude-code"
+        model = ""
+        endpoint = ""
+        tools = true
+    }
+    const root = providerConfigHome()
+    if root == "" return defaults
+    const path = root + "/sinty-agent/config.json"
+    const document = fs.ReadTextSync(path, 18446744073709551615) else {
+        return defaults
+    }
+    const decoder = agent.ReadDocument(document) else { return defaults }
+    const config = decoder.Root()
+    const name = match turnText(decoder, config, "provider") {
+        Ok(value): value
+        Err(_): "claude-code"
+    }
+    providerConfig {
+        provider = name
+        model = fieldText(decoder, config, "model")
+        endpoint = fieldText(decoder, config, "endpoint")
+        tools = true
+    }
+}
+
+fn providerConfigHome() String {
+    // SAFETY: GLib supplies a process-lifetime C string.
+    unsafe {
+        return nativeText(userConfigDirectory())
+    }
+}
+
+struct clientOptions {
+    config providerConfig
+    request String
+    conversation String
+    modelSet bool
+    endpointSet bool
+}
+
+fn parseClientArgs(args [String]) Option<clientOptions> {
+    var options = clientOptions {
+        config = loadProvider()
+        request = ""
+        conversation = ""
+        modelSet = false
+        endpointSet = false
+    }
+    const configured = text.Copy(options.config.provider)
+    var index usize = 1
+    while index < len(args) {
+        const word = text.Copy(args[index])
+        index += 1
+        if clientFlag(word) {
+            if index >= len(args) return .None
+            if !setClientOption(&options, word, args[index]) return .None
+            index += 1
+        } else {
+            if options.request != "" { options.request += " " }
+            options.request += word
+        }
+    }
+    resetClientDefaults(&options, configured)
+    .Some(options)
+}
+
+fn clientFlag(word String) bool {
+    word == "--provider" || word == "--model" ||
+        word == "--endpoint" || word == "--conversation"
+}
+
+fn setClientOption(&options clientOptions, flag String, value String) bool {
+    if flag == "--provider" {
+        options.config.provider = text.Copy(value)
+        return true
+    }
+    if flag == "--model" {
+        options.config.model = text.Copy(value)
+        options.modelSet = true
+        return true
+    }
+    if flag == "--endpoint" {
+        options.config.endpoint = text.Copy(value)
+        options.endpointSet = true
+        return true
+    }
+    if !agent.ValidId(value) return false
+    options.conversation = text.Copy(value)
+    true
+}
+
+fn resetClientDefaults(&options clientOptions, original String) void {
+    if options.modelSet || options.config.provider == original return
+    options.config.model = ""
+    if !options.endpointSet { options.config.endpoint = "" }
+}
+
+fn runProvider(config providerConfig, question String) Result<String, String> {
+    if config.provider == "local" return localChat(config, question)
+    if config.provider == "ollama" return ollamaChat(config, question)
+    if config.provider == "claude-api" return claudeAPI(config, question)
+    if config.provider == "claude-code" return claudeCode(config, question)
+    if config.provider == "codex" return codexCode(config, question)
+    .Err("unknown provider")
+}
+
+fn acpClient($config providerConfig) i32 {
+    acpServe(fn(question) capture($config) {
+        runProvider(config, question)
+    })
+    0
+}
+
+fn clientOutput(value String) void {
+    if value == "" return
+    // A closed standard output stream leaves nowhere to report the failure.
+    discard io.WriteStdoutText(value + "\n")
+}
+
+fn checkProvider(&options clientOptions) i32 {
+    if options.request != "" return clientUsage()
+    options.config.tools = false
+    const probe = "Reply with the single word ready."
+    const reply = runProvider(options.config, probe)
+    else problem { return clientFatal(problem) }
+    const trimmed = trimReply(reply)
+    if trimmed == "" return clientFatal("the model sent an empty answer")
+    clientOutput(trimmed)
+    0
+}
+
+fn trimReply(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && replySpace(value, start) { start += 1 }
+    while end > start && replySpace(value, end - 1) { end -= 1 }
+    const result = text.Slice(value, start, end) else { return "" }
+    result
+}
+
+fn replySpace(value String, index u64) bool {
+    const code = text.ByteAt(value, index) else { return false }
+    code == 32 || (code >= 9 && code <= 10) || code == 13
+}
+
+fn askProvider(options clientOptions) i32 {
+    if options.request == "" return clientUsage()
+    const memory = loadMemory(options.conversation)
+    const shown = providerWindows()
+    const full = prompt(memory, shown, options.request)
+    const answer = runProvider(options.config, full) else problem {
+        return clientFatal(problem)
+    }
+    saveMemory(options.conversation, memory, options.request, answer)
+    clientOutput(answer)
+    0
+}
+
+fn main(args [String]) i32 {
+    if realUID() == 0 || effectiveUID() == 0 {
+        return clientFatal("Sinty AI never runs as root")
+    }
+    if !attachBackgroundParent() return clientFatal("the agent stopped")
+    if len(args) == 0 return clientUsage()
+    const command = text.Copy(args[0])
+    if command == "acp" return acpClient(loadProvider())
+    if command == "key" {
+        if len(args) < 2 return clientUsage()
+        return keyInput(args[1])
+    }
+    if command != "ask" && command != "check" return clientUsage()
+    match parseClientArgs(args) {
+        Some(parsed): {
+            var options = parsed
+            if command == "check" return checkProvider(&options)
+            return askProvider(options)
+        }
+        None: { return clientUsage() }
+    }
+}

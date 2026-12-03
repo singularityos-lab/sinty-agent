@@ -1,0 +1,61 @@
+package main
+
+import gojson
+import sinty.agent
+
+extern c fn variantInt(value i32) *void as g_variant_new_int32
+extern c fn newVariantBuilder(value *const u8) *void as g_variant_builder_new
+extern c fn addVariant(builder *void, item *void) void
+as g_variant_builder_add_value
+extern c fn endVariantBuilder(builder *void) *void as g_variant_builder_end
+extern c fn releaseVariantBuilder(builder *void) void
+as g_variant_builder_unref
+
+struct announcement {
+    title String
+    body String
+}
+
+fn notificationTuple(value announcement) *void {
+    // SAFETY: the builder holds the variants until it returns the tuple.
+    unsafe {
+        const builder = newVariantBuilder(cString("(susssasa{sv}i)"))
+        var empty = TextTuple {
+            First = null<*void>()
+            Second = null<*void>()
+            Third = null<*void>()
+        }
+        addVariant(builder, newVariantText(cString("Sinty Agent")))
+        addVariant(builder, variantUint(0))
+        addVariant(builder, newVariantText(cString("")))
+        addVariant(builder, nativeVariant(value.title))
+        addVariant(builder, nativeVariant(value.body))
+        addVariant(builder, makeVariantArray(cString("s"), &empty, 0))
+        addVariant(builder, makeVariantArray(cString("{sv}"), &empty, 0))
+        addVariant(builder, variantInt(-1))
+        const result = endVariantBuilder(builder)
+        releaseVariantBuilder(builder)
+        return result
+    }
+}
+
+fn sendNotification(args gojson.Decoder) agent.Outcome {
+    const title = requiredText(args, "title") else problem {
+        return agent.Failure(problem)
+    }
+    showNotification(announcement {
+        title = title body = argumentOrEmpty(args, "body")
+    })
+}
+
+fn showNotification($note announcement) agent.Outcome {
+    const target = desktopTarget {
+        name = "org.freedesktop.Notifications"
+        path = "/org/freedesktop/Notifications"
+        interfaceName = "org.freedesktop.Notifications"
+    }
+    const result = callDesktop(target,
+        "Notify", .Notify($note), "", .Done, 5000)
+    if result.Failed return result
+    agent.Done("shown")
+}

@@ -1,0 +1,7 @@
+format foundation.package/v1
+name sinty.agentbridge
+version 1.0.0
+language 1
+fcs strict
+source src
+dependency sinty.relay 1.0.0 path ../relay

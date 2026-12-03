@@ -1,0 +1,251 @@
+package main
+
+import sinty.agent
+import std.text
+import texts
+
+extern c fn resolveWebUri(
+    base *const u8,
+    link *const u8,
+    flags u32,
+    failure *void
+) *u8 as g_uri_resolve_relative
+
+struct htmlPage {
+    title String
+    body String
+    links texts.List
+    images texts.List
+}
+
+struct htmlRender {
+    page htmlPage
+    body own text.Builder
+    anchor own text.Builder
+    target String
+    tail u64
+    space bool
+}
+
+fn renderHtml(source String, base String) htmlPage {
+    var render = htmlRender {
+        page = htmlPage {
+            title = "" body = "" links = texts.NewList()
+            images = texts.NewList()
+        }
+        body = text.NewBuilder() anchor = text.NewBuilder()
+        target = "" tail = 0 space = false
+    }
+    var at u64 = 0
+    const size = text.ByteLen(source)
+    while at < size {
+        if texts.ByteAt(source, at) == 60 {
+            at = consumeHtmlTag(&render, source, base, at)
+        } else {
+            const end = webFind(source, at, 60)
+            appendHtmlChunk(&render, decodeHtml(texts.Slice(source, at, end)))
+            at = end
+        }
+    }
+    const contents = match render.body.Finish() {
+        Ok(result): result
+        Err(_): ""
+    }
+    render.page.body = trimGuide(contents, " \n")
+    const htmlRender { page, body as _body, anchor as _anchor,
+        target as _target,
+        tail as _tail, space as _space } = $render
+    page
+}
+
+fn consumeHtmlTag(
+    &render htmlRender,
+    source String,
+    base String,
+    start u64
+) u64 {
+    const size = text.ByteLen(source)
+    if webPrefix(source, start, "<!--") {
+        const end = webFindWord(source, start + 4, "-->")
+        return end + 3 if end < size else size
+    }
+    const close = webFind(source, start + 1, 62)
+    if close == size return size
+    const tag = texts.Slice(source, start + 1, close)
+    const closing = text.StartsWith(tag, "/")
+    const first u64 = 1 if closing else 0
+    const name = htmlTagName(tag, first)
+    const next = close + 1
+    if !closing && name == "title" {
+        const end = webFindWord(source, next, "</title")
+        const title = decodeHtml(texts.Slice(source, next, end))
+        render.page.title = trimGuide(title, " \t\r\n")
+        return end
+    }
+    if !closing && htmlSkip(name) {
+        const end = webFindWord(source, next, "</" + name)
+        const gt = webFind(source, end, 62)
+        return gt + 1 if gt < size else size
+    }
+    applyHtmlTag(&render, tag, name, closing, base)
+    next
+}
+
+fn applyHtmlTag(
+    &render htmlRender,
+    tag String,
+    name String,
+    closing bool,
+    base String
+) void {
+    if !closing && name == "img" {
+        appendHtmlImage(&render, tag, base)
+        return
+    }
+    if name == "a" {
+        if closing {
+            finishHtmlLink(&render)
+        } else {
+            render.target = absoluteWebUri(base, htmlAttr(tag, "href"))
+            render.anchor = text.NewBuilder()
+        }
+        return
+    }
+    if !htmlBlock(name) return
+    appendHtmlBlock(&render, name, closing)
+}
+
+fn appendHtmlBlock(&render htmlRender, name String, closing bool) void {
+    render.space = false
+    if render.tail != 0 && render.tail != 10 { putHtml(&render, "\n", 10) }
+    if closing return
+    if name == "li" {
+        putHtml(&render, "-", 45)
+        render.space = true
+    }
+    if text.ByteLen(name) == 2 && text.StartsWith(name, "h") {
+        putHtml(&render, "##", 35)
+        render.space = true
+    }
+}
+
+fn appendHtmlChunk(&render htmlRender, chunk String) void {
+    const size = text.ByteLen(chunk)
+    var at u64 = 0
+    while at < size {
+        if webTextSpace(texts.ByteAt(chunk, at)) {
+            if render.tail != 0 && render.tail != 32 && render.tail != 10 {
+                render.space = true
+            }
+            at += 1
+            continue
+        }
+        const start = at
+        while at < size && !webTextSpace(texts.ByteAt(chunk, at)) { at += 1 }
+        if render.space {
+            putHtml(&render, " ", 32)
+            render.space = false
+        }
+        putHtml(&render, texts.Slice(chunk, start, at),
+            texts.ByteAt(chunk, at - 1))
+    }
+}
+
+fn putHtml(&render htmlRender, value String, tail u64) void {
+    putIntent(&render.body, value)
+    if render.target != "" { putIntent(&render.anchor, value) }
+    render.tail = tail
+}
+
+fn finishHtmlLink(&render htmlRender) void {
+    if render.target == "" return
+    if render.page.links.Len() < 80 {
+        const current = render.anchor.Finish() else { return }
+        const label = trimGuide(current, " \n")
+        if label != "" {
+            var shown = text.Copy(label)
+            if text.ByteLen(shown) > 120 {
+                shown = truncatedClipText(shown, 120)
+            }
+            const item = "{\"text\":" + agent.Quote(shown) +
+                ",\"url\":" + agent.Quote(render.target) + "}"
+            render.page.links.Append($item)
+        }
+    }
+    render.target = ""
+}
+
+fn appendHtmlImage(&render htmlRender, tag String, base String) void {
+    if render.page.images.Len() >= 30 return
+    const source = match htmlAttribute(tag, "src") {
+        Some(value): value
+        None: htmlAttr(tag, "data-src")
+    }
+    const url = absoluteWebUri(base, source)
+    if url == "" return
+    const item = "{\"url\":" + agent.Quote(url) + ",\"alt\":" +
+        agent.Quote(htmlAttr(tag, "alt")) + "}"
+    render.page.images.Append($item)
+}
+
+fn absoluteWebUri(base String, link String) String {
+    if link == "" || text.StartsWith(link, "data:") ||
+        text.StartsWith(link, "javascript:") { return "" }
+    // SAFETY: the URI resolver borrows its inputs and returns an owned string.
+    unsafe {
+        const given = daemonCString(link)
+        if isNull(given) return text.Copy(link)
+        const root = daemonCString(base)
+        if isNull(root) {
+            nativeFree(given)
+            return text.Copy(link)
+        }
+        const resolved = resolveWebUri(root, given, 0, null<*void>())
+        nativeFree(given)
+        nativeFree(root)
+        if isNull(resolved) return text.Copy(link)
+        const answer = nativeText(resolved)
+        nativeFree(resolved)
+        return answer
+    }
+}
+
+fn mainHtmlRegion(source String) String {
+    const main = htmlRegion(source, "main")
+    if main != "" return main
+    const article = htmlRegion(source, "article")
+    if article != "" return article
+    text.Copy(source)
+}
+
+fn htmlRegion(source String, tag String) String {
+    const size = text.ByteLen(source)
+    const open = "<" + tag
+    const close = "</" + tag + ">"
+    const width = text.ByteLen(open)
+    var from u64 = 0
+    while from < size {
+        const start = webFindWord(source, from, open)
+        if start == size return ""
+        from = start + width
+        if from < size {
+            const byte = texts.ByteAt(source, from)
+            if byte == 62 || webSpace(byte) {
+                return texts.Slice(source, start,
+                    lastHtmlClosing(source, from, close))
+            }
+        }
+    }
+    ""
+}
+
+fn lastHtmlClosing(source String, from u64, close String) u64 {
+    const size = text.ByteLen(source)
+    var end = size
+    var at = webFindWord(source, from, close)
+    while at < size {
+        end = at
+        at = webFindWord(source, at + text.ByteLen(close), close)
+    }
+    end
+}

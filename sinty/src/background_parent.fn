@@ -1,0 +1,29 @@
+package main
+
+import std.env
+import std.parse
+
+extern c fn parentPID() i32 as getppid
+extern c fn clearParentVariable(name *const u8) void as g_unsetenv
+extern c fn parentDeathSignal(
+    command i32,
+    signal usize,
+    unused1 usize,
+    unused2 usize,
+    unused3 usize
+) i32 as prctl
+
+fn attachBackgroundParent() bool {
+    const key = "SINTY_AGENT_BACKGROUND_PARENT"
+    const variable = env.Get(key) else { return true }
+    const value = match variable {
+        Some(held): held
+        None: { return true }
+    }
+    const expected = parse.I32(value) else { return false }
+    if expected <= 1 || parentPID() != expected return false
+    // SAFETY: the C key is borrowed only until g_unsetenv returns.
+    unsafe { clearParentVariable(cString("SINTY_AGENT_BACKGROUND_PARENT")) }
+    if parentDeathSignal(1, 15, 0, 0, 0) != 0 return false
+    parentPID() == expected
+}

@@ -1,0 +1,410 @@
+package main
+
+import gojson
+import sinty.agent
+import std.collections
+import std.parse
+import texts
+import wayland
+
+extern c fn truncateNumber(value f64) f64 as trunc
+
+struct windowBounds {
+    x i32
+    y i32
+    width i32
+    height i32
+}
+
+fn windowNumber(args gojson.Decoder, field String) Result<i64, String> {
+    const value = agent.Member(args, args.Root(), field) else {
+        return .Err("missing " + field)
+    }
+    match agent.IntegerOf(args, value) {
+        Ok(number): { return .Ok(number) }
+        Err(_): {}
+    }
+    match args.Kind(value) {
+        Number: {}
+        _: { return .Err("missing " + field) }
+    }
+    const number = parse.F64(agent.RawOf(args, value)) else {
+        return .Err("missing " + field)
+    }
+    const rounded = i64.From(truncateNumber(number)) else {
+        return .Err("invalid " + field)
+    }
+    .Ok(rounded)
+}
+
+fn windowObject(&windows collections.Queue<displayWindow>, id i64) u32 {
+    var object u32 = 0
+    var count = windows.Len()
+    while count > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if i64.From(window.id) == id { object = window.object }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    object
+}
+
+fn setDisplayHandle(
+    &link displayLink,
+    object u32,
+    opcode u16,
+    argument u32
+) void {
+    var request = wayland.NewRequest(object, opcode)
+    if opcode == 4 || opcode == 8 { request.U32(argument) }
+    displaySend(&link, &request)
+}
+
+fn handleOpcode(verb String) u16 {
+    if verb == "maximize" return 0
+    if verb == "unmaximize" return 1
+    if verb == "minimize" return 2
+    if verb == "unminimize" return 3
+    if verb == "focus" return 4
+    if verb == "fullscreen" return 8
+    if verb == "unfullscreen" return 9
+    65535
+}
+
+fn simpleWindowAction(&link displayLink, object u32, verb String) bool {
+    const opcode = handleOpcode(verb)
+    if opcode == 65535 return false
+    const argument = link.seat if opcode == 4 else 0
+    setDisplayHandle(&link, object, opcode, argument)
+    true
+}
+
+fn requestedBounds(args gojson.Decoder) Result<windowBounds, String> {
+    const x = windowNumber(args, "x") else reason { return .Err(reason) }
+    const y = windowNumber(args, "y") else reason { return .Err(reason) }
+    const w = windowNumber(args, "width") else reason { return .Err(reason) }
+    const h = windowNumber(args, "height") else reason {
+        return .Err(reason)
+    }
+    if w <= 0 || h <= 0 return .Err("bad size")
+    const left = i32.From(x) else { return .Err("invalid x") }
+    const top = i32.From(y) else { return .Err("invalid y") }
+    const width = i32.From(w) else { return .Err("bad size") }
+    const height = i32.From(h) else { return .Err("bad size") }
+    .Ok(windowBounds { x = left y = top width = width height = height })
+}
+
+fn sendWindowBounds(
+    &link displayLink,
+    object u32,
+    bounds windowBounds
+) void {
+    var request = wayland.NewRequest(link.tiling, 1)
+    request.U32(object)
+    request.I32(bounds.x)
+    request.I32(bounds.y)
+    request.I32(bounds.width)
+    request.I32(bounds.height)
+    displaySend(&link, &request)
+}
+
+fn snapDirection(name String) Result<u32, String> {
+    const names [10]String = [
+        "none", "left", "right", "top", "bottom", "top_left", "top_right",
+        "bottom_left", "bottom_right", "maximize"
+    ]
+    var number u32 = 0
+    for direction in names {
+        if direction == name return .Ok(number)
+        number += 1
+    }
+    .Err("unknown direction")
+}
+
+fn setWindowTiling(
+    &link displayLink,
+    object u32,
+    verb String,
+    args gojson.Decoder
+) Result<void, String> {
+    if verb != "move_resize" && verb != "snap" && verb != "workspace" {
+        return .Err("unknown action")
+    }
+    if link.tiling == 0 return .Err("the compositor does not allow this")
+    if verb == "move_resize" {
+        const bounds = requestedBounds(args) else reason {
+            return .Err(reason)
+        }
+        sendWindowBounds(&link, object, bounds)
+        return .Ok()
+    }
+    const workspace = verb == "workspace"
+    const op u16 = 4 if workspace else 3
+    var request = wayland.NewRequest(link.tiling, op)
+    request.U32(object)
+    if workspace {
+        const number = windowNumber(args, "workspace") else reason {
+            return .Err(reason)
+        }
+        const index = u32.From(number) else { return .Err("bad workspace") }
+        request.U32(index)
+    } else {
+        const name = requiredText(args, "direction") else reason {
+            return .Err(reason)
+        }
+        const direction = snapDirection(name) else reason {
+            return .Err(reason)
+        }
+        request.U32(direction)
+    }
+    displaySend(&link, &request)
+    .Ok()
+}
+
+fn findWindow(&windows collections.Queue<displayWindow>, object u32)
+Result<displayWindow, String> {
+    var count = windows.Len()
+    while count > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if window.object == object {
+                    const snapshot = copyDisplayWindow(window)
+                    windows.Enqueue($window)
+                    rotateWindows(&windows, count - 1)
+                    return .Ok(snapshot)
+                }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    .Err("no such window")
+}
+
+fn settledWindow(&link displayLink, object u32) Result<displayWindow, String> {
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    askWindowDetails(&link)
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    findWindow(&link.windows, object)
+}
+
+fn selectDisplayOutput(&outputs collections.Queue<displayOutput>, name String)
+Result<displayOutput, String> {
+    var sorted = sortedDisplayOutputs(&outputs)
+    const want = texts.Lower(name)
+    const left = want == "left" || want == "leftmost"
+    const right = want == "right" || want == "rightmost"
+    while !sorted.IsEmpty() {
+        match sorted.Dequeue() {
+            Some(output): {
+                if left || (right && sorted.IsEmpty()) {
+                    return .Ok(output)
+                }
+                if !right && texts.Lower(output.name) == want {
+                    return .Ok(output)
+                }
+            }
+            None: { break }
+        }
+    }
+    .Err("no such output; call outputs_list for the names")
+}
+
+fn movedCoordinate(
+    current i32,
+    sourceOrigin i32,
+    sourceSize i32,
+    targetOrigin i32,
+    targetSize i32,
+    windowSize i32
+) i32 {
+    const origin = i64.From(targetOrigin)
+    const extent = i64.From(targetSize) - i64.From(windowSize)
+    var offset = extent / 2
+    if sourceSize > 0 {
+        const relative = i64.From(current) - i64.From(sourceOrigin)
+        offset = relative * i64.From(targetSize) / i64.From(sourceSize)
+    }
+    if offset < 0 { offset = 0 }
+    if offset > extent { offset = extent }
+    const position = i32.From(origin + offset) else { return targetOrigin }
+    position
+}
+
+fn movedBounds(
+    &outputs collections.Queue<displayOutput>,
+    before displayWindow,
+    target displayOutput
+) windowBounds {
+    var width = before.width if before.width < target.width else target.width
+    var height = before.height if before.height < target.height else
+    target.height
+    if width < 1 { width = 1 }
+    if height < 1 { height = 1 }
+    var from = displayOutput {
+        object = 0 xdg = 0 x = 0 y = 0 width = 0 height = 0 name = ""
+    }
+    var count = outputs.Len()
+    while count > 0 {
+        match outputs.Dequeue() {
+            Some(output): {
+                if output.name != "" && output.name == before.output {
+                    from = copyDisplayOutput(output)
+                    outputs.Enqueue($output)
+                    rotateDisplayOutputs(&outputs, count - 1)
+                    break
+                }
+                outputs.Enqueue($output)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    const x = movedCoordinate(
+        before.x, from.x, from.width, target.x, target.width, width)
+    const y = movedCoordinate(
+        before.y, from.y, from.height, target.y, target.height, height)
+    windowBounds { x = x y = y width = width height = height }
+}
+
+fn rotateDisplayOutputs(&outputs collections.Queue<displayOutput>, steps i32)
+void {
+    var remaining = steps
+    while remaining > 0 {
+        match outputs.Dequeue() {
+            Some(output): { outputs.Enqueue($output) }
+            None: { break }
+        }
+        remaining -= 1
+    }
+}
+
+fn moveDisplayWindow(&link displayLink, object u32, name String)
+Result<displayWindow, String> {
+    if link.tiling == 0 return .Err("the compositor does not allow this")
+    const target = selectDisplayOutput(&link.outputs, name) else reason {
+        return .Err(reason)
+    }
+    match relocateWindow(&link, object, target) {
+        Ok: {}
+        Err(reason): { return .Err(reason) }
+    }
+    const after = settledWindow(&link, object) else reason {
+        return .Err(reason)
+    }
+    if after.output != target.name {
+        return .Err("the window is still on " + after.output + ", not on " +
+            target.name)
+    }
+    .Ok(after)
+}
+
+fn relocateWindow(&link displayLink, object u32, target displayOutput)
+Result<void, String> {
+    if target.width <= 0 || target.height <= 0 {
+        return .Err("the window did not move")
+    }
+    const initial = findWindow(&link.windows, object) else reason {
+        return .Err(reason)
+    }
+    var before = initial
+    const wasMaximized = (before.flags & 1) != 0
+    const wasFullscreen = (before.flags & 8) != 0
+    if wasFullscreen { setDisplayHandle(&link, object, 9, 0) }
+    if wasMaximized { setDisplayHandle(&link, object, 1, 0) }
+    if wasFullscreen || wasMaximized {
+        const updated = settledWindow(&link, object) else reason {
+            return .Err(reason)
+        }
+        before = updated
+    }
+    const bounds = movedBounds(&link.outputs, before, target)
+    sendWindowBounds(&link, object, bounds)
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    if wasFullscreen {
+        setDisplayHandle(&link, object, 8, target.object)
+        return .Ok()
+    }
+    if wasMaximized { setDisplayHandle(&link, object, 0, 0) }
+    .Ok()
+}
+
+fn changeDisplayWindow(
+    &link displayLink,
+    object u32,
+    verb String,
+    args gojson.Decoder
+) Result<displayWindow, String> {
+    if verb == "output" {
+        if link.tiling == 0 return .Err("the compositor does not allow this")
+        const name = requiredText(args, "output") else reason {
+            return .Err(reason)
+        }
+        return moveDisplayWindow(&link, object, name)
+    }
+    if !simpleWindowAction(&link, object, verb) {
+        match setWindowTiling(&link, object, verb, args) {
+            Ok: {}
+            Err(reason): { return .Err(reason) }
+        }
+    }
+    settledWindow(&link, object)
+}
+
+fn windowActionOutcome(window displayWindow) agent.Outcome {
+    agent.Done("{\"window\":" + displayWindowJson(window) + "}")
+}
+
+fn applyWindowAction(
+    &link displayLink,
+    id i64,
+    verb String,
+    close bool,
+    args gojson.Decoder
+) agent.Outcome {
+    if !displaySync(&link) {
+        return agent.Failure("the compositor cannot be reached")
+    }
+    const object = windowObject(&link.windows, id)
+    if object == 0 return agent.Failure("no such window")
+    if close {
+        setDisplayHandle(&link, object, 5, 0)
+        discard displaySync(&link)
+        return agent.Done("asked the window to close")
+    }
+    const window = changeDisplayWindow(&link, object, verb, args) else why {
+        return agent.Failure(why)
+    }
+    windowActionOutcome(window)
+}
+
+fn isWindowAction(name String) bool {
+    name == "window_set" || name == "window_close"
+}
+
+fn applyDisplayWindow(
+    &display waylandDesktop,
+    name String,
+    args gojson.Decoder
+) agent.Outcome {
+    const id = windowNumber(args, "id") else why { return agent.Failure(why) }
+    const close = name == "window_close"
+    const verb Result<String, String> = if close {
+        .Ok("")
+    } else {
+        requiredText(args, "action")
+    }
+    const requested = verb else why { return agent.Failure(why) }
+    const opened = displayConnection(&display) else why {
+        return agent.Failure(why)
+    }
+    var link = opened
+    const result = applyWindowAction(&link, id, requested, close, args)
+    display.link = .Some(link)
+    result
+}

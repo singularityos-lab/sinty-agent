@@ -1,0 +1,336 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.collections
+import wayland
+
+struct pointerPoint {
+    x i64
+    y i64
+}
+
+struct pointerLayout {
+    origin pointerPoint
+    right i64
+    bottom i64
+}
+
+fn pointerScreens(&outputs collections.Queue<displayOutput>) pointerLayout {
+    var left i64 = 2147483647
+    var top i64 = 2147483647
+    var right i64 = -2147483648
+    var bottom i64 = -2147483648
+    var count = outputs.Len()
+    while count > 0 {
+        match outputs.Dequeue() {
+            Some(output): {
+                const x = i64.From(output.x)
+                const y = i64.From(output.y)
+                const xEnd = x + i64.From(output.width)
+                const yEnd = y + i64.From(output.height)
+                if x < left { left = x }
+                if y < top { top = y }
+                if xEnd > right { right = xEnd }
+                if yEnd > bottom { bottom = yEnd }
+                outputs.Enqueue($output)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    pointerLayout {
+        origin = pointerPoint { x = left y = top }
+        right = right bottom = bottom
+    }
+}
+
+fn inputTime() u32 {
+    const ticks = linux.MonotonicMicroseconds() / 1000
+    const time = u32.From(ticks % 4294967296) else { return 0 }
+    time
+}
+
+fn settleInput(&link displayLink) bool {
+    if !displaySync(&link) return false
+    linux.Pause(30)
+    true
+}
+
+fn consentPresent(&windows collections.Queue<displayWindow>) bool {
+    const ids = ["dev.sinty.portal.consent", "dev.sinty.screencast.chooser",
+        "dev.sinty.PolkitAuthHelper", "dev.sinty.keyring", "zenity"]
+    var remaining = windows.Len()
+    var blocked = false
+    while remaining > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                for app in ids {
+                    if window.app == app { blocked = true }
+                }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        remaining -= 1
+    }
+    blocked
+}
+
+fn checkInputConsent(&link displayLink) Result<void, String> {
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    if consentPresent(&link.windows) {
+        return .Err("a consent window is open: only the user can answer it")
+    }
+    .Ok()
+}
+
+fn ensurePointer(&link displayLink) Result<void, String> {
+    if link.pointerManager == 0 {
+        return .Err("the compositor does not allow this")
+    }
+    if link.pointer != 0 return .Ok()
+    const object = link.connection.NewId()
+    var create = wayland.NewRequest(link.pointerManager, 0)
+    create.U32(link.seat)
+    create.U32(object)
+    displaySend(&link, &create)
+    if link.failed return .Err("the compositor cannot be reached")
+    link.pointer = object
+    .Ok()
+}
+
+fn movePointer(&link displayLink, screens pointerLayout, at pointerPoint)
+Result<void, String> {
+    const origin = screens.origin
+    if screens.right <= origin.x || screens.bottom <= origin.y {
+        return .Err("no output is known")
+    }
+    if at.x < origin.x || at.y < origin.y ||
+        at.x >= screens.right || at.y >= screens.bottom {
+        return .Err("the point is outside every screen")
+    }
+    const width = u32.From(screens.right - origin.x) else {
+        return .Err("no output is known")
+    }
+    const height = u32.From(screens.bottom - origin.y) else {
+        return .Err("no output is known")
+    }
+    const x = u32.From(at.x - origin.x) else {
+        return .Err("the point is outside every screen")
+    }
+    const y = u32.From(at.y - origin.y) else {
+        return .Err("the point is outside every screen")
+    }
+    var motion = wayland.NewRequest(link.pointer, 1)
+    motion.U32(inputTime())
+    motion.U32(x)
+    motion.U32(y)
+    motion.U32(width)
+    motion.U32(height)
+    displaySend(&link, &motion)
+    pointerFrame(&link)
+    if link.failed return .Err("the compositor cannot be reached")
+    .Ok()
+}
+
+fn pointerFrame(&link displayLink) void {
+    const object = link.pointer
+    displayCall(&link, object, 4, 0)
+}
+
+fn pointerButton(&link displayLink, button u32, down bool) void {
+    var press = wayland.NewRequest(link.pointer, 2)
+    press.U32(inputTime())
+    press.U32(button)
+    press.U32(1 if down else 0)
+    displaySend(&link, &press)
+    pointerFrame(&link)
+}
+
+fn clickPointer(&link displayLink, verb String) bool {
+    var button u32 = 272
+    if verb == "right_click" { button = 273 }
+    if verb == "middle_click" { button = 274 }
+    var remaining = 2 if verb == "double_click" else 1
+    while remaining > 0 {
+        pointerButton(&link, button, true)
+        if !settleInput(&link) return false
+        pointerButton(&link, button, false)
+        if !settleInput(&link) return false
+        remaining -= 1
+    }
+    true
+}
+
+fn scrollPointer(&link displayLink, args gojson.Decoder)
+Result<void, String> {
+    const amount = windowNumber(args, "amount") else why { return .Err(why) }
+    const steps = i32.From(amount) else { return .Err("invalid amount") }
+    const fixed = i32.From(i64.From(steps) * 3840) else {
+        return .Err("invalid amount")
+    }
+    const horizontal = argumentOrEmpty(args, "axis") == "horizontal"
+    const axis u32 = 1 if horizontal else 0
+    var source = wayland.NewRequest(link.pointer, 5)
+    source.U32(0)
+    displaySend(&link, &source)
+    var scroll = wayland.NewRequest(link.pointer, 7)
+    scroll.U32(inputTime())
+    scroll.U32(axis)
+    scroll.I32(fixed)
+    scroll.I32(steps)
+    displaySend(&link, &scroll)
+    pointerFrame(&link)
+    .Ok()
+}
+
+fn pointerOffset(value i64, origin i64) Result<i64, String> {
+    if value < -8589934592 || value > 8589934592 {
+        return .Err("the point is outside every screen")
+    }
+    .Ok(value + origin)
+}
+
+fn pointerCoordinates(
+    args gojson.Decoder,
+    xName String,
+    yName String,
+    origin pointerPoint
+) Result<pointerPoint, String> {
+    const x = windowNumber(args, xName) else why { return .Err(why) }
+    const y = windowNumber(args, yName) else why { return .Err(why) }
+    const left = pointerOffset(x, origin.x) else why { return .Err(why) }
+    const top = pointerOffset(y, origin.y) else why { return .Err(why) }
+    .Ok(pointerPoint { x = left y = top })
+}
+
+fn dragCoordinate(start i64, end i64, part i64) i64 {
+    start + (end - start) * part / 8
+}
+
+fn dragPath(
+    &link displayLink,
+    screens pointerLayout,
+    start pointerPoint,
+    end pointerPoint
+) Result<void, String> {
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    var part i64 = 1
+    while part <= 8 {
+        const at = pointerPoint {
+            x = dragCoordinate(start.x, end.x, part)
+            y = dragCoordinate(start.y, end.y, part)
+        }
+        movePointer(&link, screens, at) else why { return .Err(why) }
+        if !settleInput(&link) return .Err("the compositor cannot be reached")
+        part += 1
+    }
+    .Ok()
+}
+
+fn dragPointer(
+    &link displayLink,
+    screens pointerLayout,
+    start pointerPoint,
+    end pointerPoint
+) Result<void, String> {
+    pointerButton(&link, 272, true)
+    const result = dragPath(&link, screens, start, end)
+    pointerButton(&link, 272, false)
+    result else why { return .Err(why) }
+    link.pointerAt = .Some(end)
+    .Ok()
+}
+
+fn pointerOrigin(&link displayLink, args gojson.Decoder)
+Result<pointerPoint, String> {
+    askWindowDetails(&link)
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    const id = windowNumber(args, "window") else {
+        return .Ok(pointerPoint { x = 0 y = 0 })
+    }
+    const object = windowObject(&link.windows, id)
+    if object == 0 return .Err("no such window")
+    discard simpleWindowAction(&link, object, "focus")
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    const window = settledWindow(&link, object) else why {
+        return .Err(why)
+    }
+    .Ok(pointerPoint { x = i64.From(window.x) y = i64.From(window.y) })
+}
+
+fn pointerAction(
+    &link displayLink,
+    verb String,
+    args gojson.Decoder,
+    origin pointerPoint
+) Result<void, String> {
+    const start = pointerCoordinates(args, "x", "y", origin) else why {
+        return .Err(why)
+    }
+    const screens = pointerScreens(&link.outputs)
+    movePointer(&link, screens, start) else why { return .Err(why) }
+    link.pointerAt = .Some(start)
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    if verb == "move" return .Ok()
+    pointerGesture(&link, verb, args, screens, start, origin)
+}
+
+fn pointerGesture(
+    &link displayLink,
+    verb String,
+    args gojson.Decoder,
+    screens pointerLayout,
+    start pointerPoint,
+    origin pointerPoint
+) Result<void, String> {
+    if verb == "scroll" {
+        scrollPointer(&link, args) else why { return .Err(why) }
+    } else {
+        if verb == "drag" {
+            const end = pointerCoordinates(args, "to_x", "to_y", origin)
+            else why { return .Err(why) }
+            dragPointer(&link, screens, start, end) else why {
+                return .Err(why)
+            }
+        } else {
+            if verb != "click" && verb != "right_click" &&
+                verb != "middle_click" && verb != "double_click" {
+                return .Err("unknown action")
+            }
+            if !clickPointer(&link, verb) {
+                return .Err("the compositor cannot be reached")
+            }
+        }
+    }
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    .Ok()
+}
+
+fn runPointer(&link displayLink, verb String, args gojson.Decoder)
+Result<void, String> {
+    checkInputConsent(&link) else why { return .Err(why) }
+    ensurePointer(&link) else why { return .Err(why) }
+    const origin = pointerOrigin(&link, args) else why { return .Err(why) }
+    pointerAction(&link, verb, args, origin)
+}
+
+fn applyDisplayPointer(&display waylandDesktop, args gojson.Decoder)
+agent.Outcome {
+    const verb = requiredText(args, "action") else why {
+        return agent.Failure(why)
+    }
+    const connected = displayConnection(&display) else why {
+        return agent.Failure(why)
+    }
+    var link = connected
+    const result = runPointer(&link, verb, args)
+    display.pointerAt = replace link.pointerAt with .None
+    display.link = .Some(link)
+    match result {
+        Ok: agent.Done("done")
+        Err(why): agent.Failure(why)
+    }
+}

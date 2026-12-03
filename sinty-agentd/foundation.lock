@@ -1,0 +1,31 @@
+format foundation.lock/v1
+root sinty.agentd 1.0.0
+target linux
+package busservice 0.1.17 sha256:6f55ae321c3357eeff57df9296751d6dfc66ccc644700816dac7e6a45fbd6027 registry foundation
+package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
+package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
+package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
+package sinty.agent 1.0.0 sha256:2ef5144d98eaa8607e9969b635135dc2f6b59028e48d267d01aa64a9fb9d1a93 path ../core
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
+package wayland 0.1.2 sha256:f4c0609bf94f97f02ea0f6582b78910bd73eb1282f7dd090d9f68d85a26e70ce registry foundation
+edge busservice dbus
+edge busservice linux
+edge busservice texts
+edge gojson texts
+edge linux texts
+edge sinty.agent gojson
+edge sinty.agent linux
+edge sinty.agent reals
+edge sinty.agent texts
+edge sinty.agentd busservice
+edge sinty.agentd dbus
+edge sinty.agentd gojson
+edge sinty.agentd linux
+edge sinty.agentd reals
+edge sinty.agentd sinty.agent
+edge sinty.agentd texts
+edge sinty.agentd wayland
+edge wayland linux
+edge wayland reals
+edge wayland texts

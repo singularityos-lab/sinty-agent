@@ -1,0 +1,108 @@
+package main
+
+import linux
+import std.bytes
+import std.text
+
+extern c fn realUID() u32 as getuid
+extern c fn effectiveUID() u32 as geteuid
+extern c fn runtimeDirectory() *const u8 as g_get_user_runtime_dir
+extern c fn stateDirectory() *const u8 as g_get_user_state_dir
+extern c fn configDirectory() *const u8 as g_get_user_config_dir
+extern c fn nativeAllocate(size usize) *u8 as g_malloc0
+extern c fn nativeFree(value *void) void as g_free
+extern c fn makeParents(path *const u8, mode i32) i32
+as g_mkdir_with_parents
+extern c fn deletePath(path *const u8) i32 as unlink
+extern c fn setMask(mode u32) u32 as umask
+
+struct daemonPaths {
+    socket String
+    config String
+    state String
+}
+
+fn nativeText(value *const u8) String {
+    // SAFETY: the caller holds a null or readable NUL-terminated pointer.
+    unsafe {
+        if isNull(value) return ""
+        var size usize = 0
+        while *(value + size) != 0 { size += 1 }
+        const data = bytes.CopyFromRaw(value, u64.From(size))
+        else { return "" }
+        const converted = data.Text() else { return "" }
+        return converted
+    }
+}
+
+fn daemonCString(value String) *u8 {
+    // SAFETY: g_malloc0 provides length bytes and a trailing zero byte.
+    unsafe {
+        const length = len(value)
+        const output = nativeAllocate(length + 1)
+        const source = bytes.FromText(value)
+        match source.CopyToRaw(output, u64.From(length)) {
+            Ok: { return output }
+            Err(_): {
+                nativeFree(output)
+                return null<*u8>()
+            }
+        }
+    }
+}
+
+fn daemonDirectory(path String) bool {
+    // SAFETY: GLib borrows the path until the synchronous mkdir returns.
+    unsafe {
+        const value = daemonCString(path)
+        if isNull(value) return false
+        const status = makeParents(value, 448)
+        nativeFree(value)
+        return status == 0
+    }
+}
+
+fn daemonPaths() Result<daemonPaths, String> {
+    // SAFETY: GLib keeps the three directory strings for the process.
+    unsafe {
+        const runtime = nativeText(runtimeDirectory())
+        const state = nativeText(stateDirectory())
+        const config = nativeText(configDirectory())
+        if runtime == "" || state == "" || config == "" {
+            return .Err("cannot find the agent directories")
+        }
+        const directory = runtime + "/sinty-agent"
+        const stored = state + "/sinty-agent"
+        if !daemonDirectory(directory) || !daemonDirectory(stored) {
+            return .Err("cannot create the agent directories")
+        }
+        return .Ok(daemonPaths {
+            socket = directory + "/mcp.sock"
+            config = config + "/sinty-agent/config.json"
+            state = stored
+        })
+    }
+}
+
+fn openListener(path String) Result<i32, String> {
+    if len(path) >= 108 return .Err("socket path too long")
+    if !text.StartsWith(path, "/") return .Err("socket path must be absolute")
+    // SAFETY: the supplied path is terminated and owned by this call.
+    unsafe {
+        const file = daemonCString(path)
+        if isNull(file) return .Err("out of memory")
+        discard deletePath(file)
+        nativeFree(file)
+    }
+    const previous = setMask(127)
+    const result = linux.ListenLocal(path)
+    discard setMask(previous)
+    const descriptor = result else { return .Err("cannot bind " + path) }
+    .Ok(descriptor)
+}
+
+fn sessionForPeer(client linux.Peer, guest bool, testTrust String)
+agentSession {
+    const pid = client.Process if client.Known else 0
+    initialSession(pid, guest, testTrust)
+}

@@ -1,0 +1,65 @@
+package main
+
+import sinty.relay
+import std.bytes
+
+extern c fn userStateDirectory() *const u8 as g_get_user_state_dir
+extern c fn realTimeMicros() i64 as g_get_real_time
+extern c fn allocateText(count usize) *u8 as g_malloc0
+extern c fn freeText(value *void) void as g_free
+extern c fn makeParents(path *const u8, mode i32) i32
+as g_mkdir_with_parents
+extern c fn replaceFile(
+    path *const u8,
+    body *const u8,
+    length isize,
+    flags i32,
+    mode i32,
+    problem *void
+) i32 as g_file_set_contents_full
+
+fn nativeText(value *const u8) String {
+    // SAFETY: value is null or a readable NUL-terminated C string.
+    unsafe {
+        if isNull(value) return ""
+        const size = u64.From(relay.Length(value))
+        const data = bytes.CopyFromRaw(value, size) else { return "" }
+        const result = data.Text() else { return "" }
+        return result
+    }
+}
+
+fn terminated(value String) *u8 {
+    // SAFETY: an allocation of len + 1 bytes leaves a trailing NUL.
+    unsafe {
+        const data = allocateText(len(value) + 1)
+        const source = bytes.FromText(value)
+        match source.CopyToRaw(data, u64.From(len(value))) {
+            Ok: { return data }
+            Err(_): {
+                freeText(data)
+                return null<*u8>()
+            }
+        }
+    }
+}
+
+fn saveStateFile(dir String, path String, body String) void {
+    const size = isize.From(len(body)) else { return }
+    // SAFETY: GLib borrows all three terminated buffers until it returns.
+    unsafe {
+        const directory = terminated(dir)
+        if isNull(directory) return
+        const status = makeParents(directory, 448)
+        freeText(directory)
+        if status != 0 return
+        const destination = terminated(path)
+        if isNull(destination) return
+        const data = terminated(body)
+        if !isNull(data) {
+            discard replaceFile(destination, data, size, 1, 384, null<*void>())
+            freeText(data)
+        }
+        freeText(destination)
+    }
+}

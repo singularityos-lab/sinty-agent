@@ -1,0 +1,52 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+extern c fn validInterfaceName(value *const u8) i32
+as g_dbus_is_interface_name
+extern c fn validMemberName(value *const u8) i32 as g_dbus_is_member_name
+
+struct typedCall {
+    bus i32
+    target desktopTarget
+    method String
+    milliseconds i32
+}
+
+fn typedBusTarget(args gojson.Decoder) Result<typedCall, String> {
+    const bus = requiredText(args, "bus") else why { return .Err(why) }
+    const name = requiredText(args, "name") else why { return .Err(why) }
+    const path = requiredText(args, "path") else why { return .Err(why) }
+    const iface = requiredText(args, "interface") else why {
+        return .Err(why)
+    }
+    const method = requiredText(args, "method") else why { return .Err(why) }
+    const kind = 1 if bus == "system" else 2
+    .Ok(typedCall {
+        bus = kind method = method milliseconds = 30000
+        target = desktopTarget { name = name path = path interfaceName = iface }
+    })
+}
+
+fn parseBusTuple(raw String) Result<*void, String> {
+    // SAFETY: g_variant_parse borrows the input and returns a full reference.
+    unsafe {
+        const input = daemonCString(raw)
+        if isNull(input) return .Err("out of memory")
+        var failure = GioFailure { Error = null<*GioError>() }
+        const value = parseSettingVariant(null<*const void>(), input,
+            null<*const u8>(), null<*void>(), &failure)
+        nativeFree(input)
+        if isNull(value) {
+            const error = gioProblem(failure, "failed")
+            return .Err(text.Copy(error.Text))
+        }
+        if hasVariantType(value, cString("r")) == 0 {
+            releaseVariant(value)
+            return .Err("args must be a tuple")
+        }
+        return .Ok(value)
+    }
+}

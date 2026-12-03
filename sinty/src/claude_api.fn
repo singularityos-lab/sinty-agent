@@ -1,0 +1,184 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+struct claudeState {
+    url String
+    model String
+    key String
+    tools String
+    messages String
+}
+
+fn claudeAPI(config providerConfig, question String) Result<String, String> {
+    const key = lookupProviderKey("claude-api") else problem {
+        return .Err(problem)
+    }
+    const model = defaultModel(config.model)
+    const endpoint = claudeEndpoint(config.endpoint)
+    var state = claudeState {
+        url = endpoint + "/v1/messages"
+        model = model
+        key = key
+        tools = ""
+        messages = providerMessage("user", question)
+    }
+    if !config.tools return plainClaude(state)
+    const opened = openMcp() else problem { return .Err(problem) }
+    var client = opened
+    const result = runClaude(&state, &client)
+    closeMcp(client)
+    result
+}
+
+fn defaultModel(model String) String {
+    if model == "" return "claude-opus-5-5"
+    text.Copy(model)
+}
+
+fn claudeEndpoint(endpoint String) String {
+    if endpoint == "" return "https://api.anthropic.com"
+    text.Copy(endpoint)
+}
+
+fn sendClaude(
+    state claudeState,
+    last bool
+) Result<own gojson.Decoder, String> {
+    var definitions = ""
+    if state.tools != "" {
+        definitions = ",\"tools\":[" + state.tools + "]"
+        if last { definitions += ",\"tool_choice\":{\"type\":\"none\"}" }
+    }
+    const body = "{\"model\":" + agent.Quote(state.model) +
+        ",\"max_tokens\":4096,\"system\":" + agent.Quote(systemPrompt()) +
+        definitions + ",\"messages\":[" + state.messages + "]}"
+    const headers = [
+        httpHeader { name = "x-api-key" value = text.Copy(state.key) },
+        httpHeader { name = "anthropic-version" value = "2023-06-01" }
+    ]
+    providerPost(state.url, body, headers)
+}
+
+fn claudeContent(decoder gojson.Decoder) Result<gojson.Value, String> {
+    const content = agent.Member(decoder, decoder.Root(), "content") else {
+        return .Err(unreadableAnswer())
+    }
+    if !agent.IsList(decoder, content) return .Err(unreadableAnswer())
+    .Ok(content)
+}
+
+fn plainClaude(state claudeState) Result<String, String> {
+    const decoder = sendClaude(state, false) else problem {
+        return .Err(problem)
+    }
+    const content = claudeContent(decoder) else problem {
+        return .Err(problem)
+    }
+    var items = decoder.Items(content)
+    var said = text.NewBuilder()
+    while items.Next(decoder) {
+        const item = items.Value
+        const kind = fieldText(decoder, item, "type")
+        if kind == "tool_use" return .Err(unreadableAnswer())
+        if kind == "text" {
+            appendText(&said, fieldText(decoder, item, "text"))
+        }
+    }
+    const reply = said.Finish() else { return .Err("out of memory") }
+    .Ok(reply)
+}
+
+fn runClaude(
+    &state claudeState,
+    &client modelMcp
+) Result<String, String> {
+    const catalog = mcpCall(&client, "tools/list", "{}") else problem {
+        return .Err(problem)
+    }
+    const tools = toolDefinitions(catalog, true) else problem {
+        return .Err(problem)
+    }
+    state.tools = tools
+    var round = 1
+    while round <= 250 {
+        const last = round == 250
+        if last {
+            state.messages += "," + providerMessage("user", wrapUpPrompt())
+        }
+        const decoder = sendClaude(state, last) else problem {
+            return .Err(problem)
+        }
+        const content = claudeContent(decoder) else problem {
+            return .Err(problem)
+        }
+        const output = claudeBlocks(&client, decoder, content) else problem {
+            return .Err(problem)
+        }
+        if output.results == "" return .Ok(text.Copy(output.said))
+        state.messages += ",{\"role\":\"assistant\",\"content\":" +
+            agent.RawOf(decoder, content) + "}" +
+            ",{\"role\":\"user\",\"content\":[" + output.results + "]}"
+        round += 1
+    }
+    .Err("stopped after too many steps")
+}
+
+struct claudeResponse {
+    said String
+    results String
+}
+
+fn claudeBlocks(
+    &client modelMcp,
+    decoder gojson.Decoder,
+    content gojson.Value
+) Result<claudeResponse, String> {
+    var items = decoder.Items(content)
+    var said = text.NewBuilder()
+    var results = text.NewBuilder()
+    var first = true
+    while items.Next(decoder) {
+        const item = items.Value
+        const kind = fieldText(decoder, item, "type")
+        if kind == "text" {
+            appendText(&said, fieldText(decoder, item, "text"))
+        }
+        if kind == "tool_use" {
+            const output = claudeTool(&client, decoder, item) else problem {
+                return .Err(problem)
+            }
+            if !first { appendText(&results, ",") }
+            first = false
+            appendText(&results, output)
+        }
+    }
+    const answer = said.Finish() else { return .Err("out of memory") }
+    const response = results.Finish() else { return .Err("out of memory") }
+    .Ok(claudeResponse { said = answer results = response })
+}
+
+fn claudeTool(
+    &client modelMcp,
+    decoder gojson.Decoder,
+    item gojson.Value
+) Result<String, String> {
+    const nameValue = agent.Member(decoder, item, "name") else {
+        return .Err(unreadableAnswer())
+    }
+    const name = agent.TextOf(decoder, nameValue) else {
+        return .Err(unreadableAnswer())
+    }
+    const input = agent.Member(decoder, item, "input") else {
+        return .Err(unreadableAnswer())
+    }
+    const result = mcpTool(&client, name, agent.RawOf(decoder, input))
+    else problem { return .Err(problem) }
+    const id = agent.Member(decoder, item, "id") else {
+        return .Err(unreadableAnswer())
+    }
+    .Ok("{\"type\":\"tool_result\",\"tool_use_id\":" +
+        agent.RawOf(decoder, id) + ",\"content\":" + agent.Quote(result) + "}")
+}

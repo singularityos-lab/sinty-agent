@@ -1,0 +1,65 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+struct windowOutput {
+    lines own text.Builder
+    first bool
+}
+
+fn visibleWindowsText(response String) Result<String, String> {
+    const decoder = agent.ReadDocument(response) else problem {
+        return .Err(problem)
+    }
+    const object = decoder.Root()
+    const failed = agent.OptionalBool(decoder, object, "isError", false)
+    else problem { return .Err(problem) }
+    if failed return .Err("window request failed")
+    const content = agent.Member(decoder, object, "content") else problem {
+        return .Err(problem)
+    }
+    if !agent.IsList(decoder, content) return .Err("missing window content")
+    var items = decoder.Items(content)
+    if !items.Next(decoder) return .Err("missing window content")
+    .Ok(fieldText(decoder, items.Value, "text"))
+}
+
+fn renderVisibleWindows(response String) String {
+    const document = visibleWindowsText(response) else { return "" }
+    const decoder = agent.ReadDocument(document) else { return "" }
+    const records = decoder.Root()
+    if !agent.IsList(decoder, records) return ""
+    var out = windowOutput { lines = text.NewBuilder() first = true }
+    appendWindows(&out, decoder, records, true)
+    appendWindows(&out, decoder, records, false)
+    const result = out.lines.Finish() else { return "" }
+    result
+}
+
+fn appendWindows(
+    &out windowOutput,
+    decoder gojson.Decoder,
+    records gojson.Value,
+    focused bool
+) void {
+    var items = decoder.Items(records)
+    while items.Next(decoder) {
+        const value = items.Value
+        const hasFocus = knownWindowFocus(decoder, value)
+        if hasFocus != focused continue
+        const app = fieldText(decoder, value, "app_id")
+        const title = fieldText(decoder, value, "title")
+        const suffix = " (focused)" if focused else ""
+        if !out.first { appendText(&out.lines, "\n") }
+        out.first = false
+        appendText(&out.lines, "- " + app + ": " + title + suffix)
+    }
+}
+
+fn knownWindowFocus(decoder gojson.Decoder, window gojson.Value) bool {
+    const result = agent.OptionalBool(decoder, window, "focused", false)
+    else { return false }
+    result
+}

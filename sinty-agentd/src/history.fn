@@ -1,0 +1,128 @@
+package main
+
+import busservice
+import dbus
+import linux
+import sinty.agent
+import std.bytes
+import std.format
+import std.text
+
+extern c fn realClock() i64 as g_get_real_time
+
+struct undone {
+    outcome agent.Outcome
+    id u32
+    instruction String
+}
+
+fn receipt(
+    path String,
+    tool String,
+    args String,
+    verdict String,
+    result agent.Outcome,
+    change u32
+) void {
+    const flags = linux.WriteOnlyFlag() | linux.AppendFlag() |
+        linux.CreateFlag()
+    const fd = linux.OpenFile(path, flags, 384) else { return }
+    const failed = "true" if result.Failed else "false"
+    const line = "{\"time\":" + format.I64(realClock() / 1000000) +
+        ",\"tool\":" + agent.Quote(tool) + ",\"args\":" + args +
+        ",\"verdict\":" + agent.Quote(verdict) + ",\"failed\":" + failed +
+        ",\"change\":" + changeId(change) + "}\n"
+    // A receipt write failure cannot change the completed tool result.
+    discard linux.WriteAll(fd, bytes.FromText(line))
+    linux.CloseDescriptor(fd)
+}
+
+fn changeId(value u32) String {
+    format.U64(u64.From(value))
+}
+
+fn resolveUndo(&journal agent.Journal, id u32) undone {
+    const lookup = lookupUndo(journal, id)
+    const change = lookup else { return noUndo() }
+    if change.Undone return noUndo()
+    match change.Kind {
+        Setting: undoSetting(&journal, change)
+        Instruction: undoInstruction(&journal, change)
+        Profile: undoProfile(&journal, change)
+        CtrlZ: undoAppAction(&journal, change)
+    }
+}
+
+fn lookupUndo(journal agent.Journal, id u32) Result<agent.Change, String> {
+    if id == 0 return journal.Last()
+    journal.Get(id)
+}
+
+fn noUndo() undone {
+    undoResult(0, agent.Failure("nothing to undo with that id"))
+}
+
+fn undoResult(id u32, result agent.Outcome) undone {
+    undone { outcome = copyOutcome(result) id = id instruction = "" }
+}
+
+fn undoSetting(&journal agent.Journal, change agent.Change) undone {
+    const key = settingKey {
+        schema = text.Copy(change.Schema)
+        path = text.Copy(change.Path)
+        key = text.Copy(change.Key)
+    }
+    const written = writeSetting(key, change.Undo)
+    if written.Failed return undoResult(change.Id, written)
+    const read = readSetting(key, false)
+    if read.Failed || read.Text != change.Undo {
+        return undoResult(change.Id, agent.Failure(
+                "NOT DONE: the setting reads back a different value"))
+    }
+    journal.MarkUndone(change.Id)
+    undoResult(change.Id, agent.Done("undone: " + change.Schema + " " +
+            change.Key + " is " + read.Text + " again, read back"))
+}
+
+fn undoInstruction(&journal agent.Journal, change agent.Change) undone {
+    journal.MarkUndone(change.Id)
+    const message = "In " + change.App + ", undo change " +
+        changeId(change.Id) + " (" + change.Summary + "): " + change.Undo +
+        ". Read the result back before saying it is undone."
+    undone {
+        outcome = agent.Done(message)
+        id = change.Id
+        instruction = message
+    }
+}
+
+fn undoDocument(result undone) String {
+    const instructed = result.instruction != ""
+    const done = "true" if !instructed && !result.outcome.Failed else "false"
+    var instruction = "null"
+    if instructed { instruction = agent.Quote(result.instruction) }
+    const failed = "true" if result.outcome.Failed else "false"
+    "{\"id\":" + changeId(result.id) + ",\"done\":" + done +
+        ",\"failed\":" + failed + ",\"text\":" +
+        agent.Quote(result.outcome.Text) + ",\"instruction\":" +
+        instruction + "}"
+}
+
+fn undoReply(&state controlService, call dbus.Message) own dbus.Message {
+    if call.Signature != "u" return busservice.InvalidArguments(call)
+    const arguments = call.Arguments()
+    match arguments {
+        Some(decoded): {
+            var args = decoded
+            const id = args.Uint32()
+            if args.Failed() || args.Remaining() != 0 {
+                return busservice.InvalidArguments(call)
+            }
+            const result = resolveUndo(&state.journal, id)
+            receipt(state.receipts, "change_undo", changeId(result.id),
+                "user", result.outcome, result.id)
+            return busservice.TextReply(call, undoDocument(result))
+        }
+        None: busservice.InvalidArguments(call)
+    }
+}

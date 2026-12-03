@@ -1,0 +1,323 @@
+package main
+
+import sinty.agent
+
+// Error owned by GLib until g_error_free.
+struct GioError {
+    // Domain quark.
+    Domain u32
+    // Code within the domain.
+    Code i32
+    // Message borrowed from the error.
+    Message *const u8
+}
+
+// Output slot for GError **.
+struct GioFailure {
+    // Error returned by GLib.
+    Error *GioError
+}
+
+extern c fn freeGioError(error *GioError) void as g_error_free
+extern c fn desktopBus(kind i32, cancel *void, &error GioFailure) *void
+as g_bus_get_sync
+extern c fn desktopCall(
+    connection *void,
+    name *const u8,
+    path *const u8,
+    interfaceName *const u8,
+    method *const u8,
+    arguments *void,
+    replyType *const u8,
+    flags i32,
+    milliseconds i32,
+    cancel *void,
+    &error GioFailure
+) *void as g_dbus_connection_call_sync
+extern c fn newVariantText(value *const u8) *void as g_variant_new_string
+extern c fn makeTuple(&values TextTuple, count usize) *void
+as g_variant_new_tuple
+extern c fn variantBool(value i32) *void as g_variant_new_boolean
+extern c fn variantUint(value u32) *void as g_variant_new_uint32
+extern c fn wrapVariant(value *void) *void as g_variant_new_variant
+extern c fn makeVariantArray(
+    itemType *const u8,
+    &children TextTuple,
+    count usize
+) *void as g_variant_new_array
+extern c fn clearSecret(value *void, size usize) void as explicit_bzero
+extern c fn variantAt(value *void, index usize) *void
+as g_variant_get_child_value
+extern c fn variantCount(value *void) usize as g_variant_n_children
+extern c fn variantString(value *void, length *void) *const u8
+as g_variant_get_string
+
+// Arguments to g_variant_new_tuple, as three adjacent pointers.
+struct TextTuple {
+    // First string variant.
+    First *void
+    // Second string variant when present.
+    Second *void
+    // Third variant when present.
+    Third *void
+}
+
+struct desktopTarget {
+    name String
+    path String
+    interfaceName String
+}
+
+enum desktopArgs {
+    Empty
+    One(String)
+    Two(desktopPair)
+    Setting(indexedValue)
+    Clipboard(clipboardValue)
+    Action(desktopAction)
+    Notify(announcement)
+}
+
+struct desktopPair {
+    first String
+    second String
+}
+
+struct desktopAction {
+    name String
+    value String
+    parameter bool
+}
+
+enum desktopReply {
+    Done
+    Text
+    Printed
+    TextList
+}
+
+fn nativeVariant(value String) *void {
+    // SAFETY: g_variant_new_string takes its own copy of this string.
+    unsafe {
+        const name = daemonCString(value)
+        if isNull(name) return null<*void>()
+        const variant = newVariantText(name)
+        nativeFree(name)
+        return variant
+    }
+}
+
+fn oneTuple(value String) *void {
+    // SAFETY: g_variant_new_tuple consumes the child's floating reference.
+    unsafe {
+        const child = nativeVariant(value)
+        if isNull(child) return null<*void>()
+        var items = TextTuple {
+            First = child Second = null<*void>() Third = null<*void>()
+        }
+        return makeTuple(&items, 1)
+    }
+}
+
+fn twoTuple(value desktopPair) *void {
+    // SAFETY: g_variant_new_tuple consumes the children's floating references.
+    unsafe {
+        const first = nativeVariant(value.first)
+        if isNull(first) return null<*void>()
+        const second = nativeVariant(value.second)
+        if isNull(second) {
+            releaseVariant(first)
+            return null<*void>()
+        }
+        var items = TextTuple {
+            First = first Second = second Third = null<*void>()
+        }
+        return makeTuple(&items, 2)
+    }
+}
+
+fn clipboardTuple(value clipboardValue) *void {
+    // SAFETY: GLib copies the terminated text before its buffer is cleared.
+    unsafe {
+        const name = daemonCString(value.content)
+        if isNull(name) return null<*void>()
+        const payload = newVariantText(name)
+        clearSecret(name, len(value.content))
+        nativeFree(name)
+        const sensitive = 1 if value.sensitive else 0
+        var items = TextTuple {
+            First = payload
+            Second = variantBool(sensitive)
+            Third = variantUint(value.clearAfter)
+        }
+        return makeTuple(&items, 3)
+    }
+}
+
+fn actionTuple(value desktopAction) *void {
+    // SAFETY: each builder consumes the supplied floating references.
+    unsafe {
+        var children = TextTuple {
+            First = null<*void>()
+            Second = null<*void>()
+            Third = null<*void>()
+        }
+        const data = makeVariantArray(cString("{sv}"), &children, 0)
+        var count usize = 0
+        if value.parameter {
+            children.First = wrapVariant(nativeVariant(value.value))
+            count = 1
+        }
+        var result = TextTuple {
+            First = nativeVariant(value.name)
+            Second = makeVariantArray(cString("v"), &children, count)
+            Third = data
+        }
+        return makeTuple(&result, 3)
+    }
+}
+
+fn nativeDesktopArgs($args desktopArgs) *void {
+    match args {
+        Empty: {
+            // SAFETY: GIO accepts null for the empty argument tuple.
+            unsafe { return null<*void>() }
+        }
+        One(value): oneTuple(value)
+        Two(value): twoTuple(value)
+        Setting(value): indexedValueTuple(value)
+        Clipboard(value): clipboardTuple(value)
+        Action(value): actionTuple(value)
+        Notify(value): notificationTuple(value)
+    }
+}
+
+fn gioProblem(failure GioFailure, message String) agent.Outcome {
+    // SAFETY: the error owns its message until g_error_free.
+    unsafe {
+        if isNull(failure.Error) return agent.Failure(message)
+        const detail = nativeText((*failure.Error).Message)
+        freeGioError(failure.Error)
+        return agent.Failure(detail)
+    }
+}
+
+fn callDesktop(
+    target desktopTarget,
+    method String,
+    $args desktopArgs,
+    signature String,
+    kind desktopReply,
+    milliseconds i32
+) agent.Outcome {
+    // SAFETY: a null cancellable leaves this call synchronous.
+    unsafe {
+        return callDesktopWithCancel(target, method, $args, signature, kind,
+            milliseconds, null<*void>())
+    }
+}
+
+fn callDesktopWithCancel(
+    target desktopTarget,
+    method String,
+    $args desktopArgs,
+    signature String,
+    kind desktopReply,
+    milliseconds i32,
+    cancel *void
+) agent.Outcome {
+    // SAFETY: the session connection and error slot live through the call.
+    unsafe {
+        var failure = GioFailure { Error = null<*GioError>() }
+        const connection = desktopBus(2, cancel, &failure)
+        if isNull(connection) return gioProblem(failure, "no session bus")
+        const result = callDesktopAt(connection, target, method, $args,
+            signature, kind, milliseconds, cancel)
+        releaseFile(connection)
+        return result
+    }
+}
+
+fn callDesktopAt(
+    connection *void,
+    target desktopTarget,
+    method String,
+    $args desktopArgs,
+    signature String,
+    kind desktopReply,
+    milliseconds i32,
+    cancel *void
+) agent.Outcome {
+    // SAFETY: connection and buffers outlive the synchronous call.
+    unsafe {
+        const busName = daemonCString(target.name)
+        const path = daemonCString(target.path)
+        const iface = daemonCString(target.interfaceName)
+        const member = daemonCString(method)
+        var expected = null<*u8>()
+        if signature != "" { expected = daemonCString(signature) }
+        const parameters = nativeDesktopArgs($args)
+        var failure = GioFailure { Error = null<*GioError>() }
+        const reply = desktopCall(connection, busName, path, iface, member,
+            parameters, expected, 0, milliseconds, cancel, &failure)
+        nativeFree(busName)
+        nativeFree(path)
+        nativeFree(iface)
+        nativeFree(member)
+        nativeFree(expected)
+        if isNull(reply) return gioProblem(failure, "call failed")
+        const outcome = extractDesktopReply(reply, kind)
+        releaseVariant(reply)
+        return outcome
+    }
+}
+
+fn extractDesktopReply(reply *void, kind desktopReply) agent.Outcome {
+    match kind {
+        Done: agent.Done("done")
+        Text: stringDesktopReply(reply)
+        Printed: printedDesktopReply(reply)
+        TextList: listDesktopReply(reply)
+    }
+}
+
+fn stringDesktopReply(reply *void) agent.Outcome {
+    // SAFETY: the expected reply type is (s).
+    unsafe {
+        const child = variantAt(reply, 0)
+        const result = agent.Done(nativeText(
+                variantString(child, null<*void>())))
+        releaseVariant(child)
+        return result
+    }
+}
+
+fn printedDesktopReply(reply *void) agent.Outcome {
+    // SAFETY: g_variant_print returns an owned NUL-terminated buffer.
+    unsafe {
+        const printed = variantPrint(reply, 0)
+        const result = agent.Done(nativeText(printed))
+        nativeFree(printed)
+        return result
+    }
+}
+
+fn listDesktopReply(reply *void) agent.Outcome {
+    // SAFETY: the expected reply type is (as).
+    unsafe {
+        const list = variantAt(reply, 0)
+        const count = variantCount(list)
+        var at usize = 0
+        var written = "["
+        while at < count {
+            const child = variantAt(list, at)
+            const item = nativeText(variantString(child, null<*void>()))
+            releaseVariant(child)
+            if at != 0 { written += "," }
+            written += agent.Quote(item)
+            at += 1
+        }
+        releaseVariant(list)
+        return agent.Done(written + "]")
+    }
+}

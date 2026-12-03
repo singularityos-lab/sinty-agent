@@ -1,0 +1,268 @@
+package main
+
+import busservice
+import gojson
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.path as paths
+import std.text
+
+extern c fn clipUriFromFile(
+    path *const u8,
+    host *const u8,
+    failure *void
+) *u8 as g_filename_to_uri
+extern c fn clipContentType(
+    path *const u8,
+    data *const u8,
+    size usize,
+    unsure *void
+) *u8 as g_content_type_guess
+extern c fn clipTypeMime(kind *const u8) *u8 as g_content_type_get_mime_type
+
+struct clipboardSubmission {
+    items own collections.Queue<clipboardData>
+    first String
+    description String
+}
+
+fn newClipSubmission(description String) clipboardSubmission {
+    clipboardSubmission {
+        items = collections.NewQueue<clipboardData>()
+        first = "" description = text.Copy(description)
+    }
+}
+
+fn addClipPayload(
+    &submission clipboardSubmission,
+    mime String,
+    $data own bytes.Bytes
+) void {
+    if submission.items.IsEmpty() { submission.first = text.Copy(mime) }
+    submission.items.Enqueue(clipboardData {
+        mime = text.Copy(mime) data = data
+    })
+}
+
+fn addClipText(
+    &submission clipboardSubmission,
+    body bytes.Bytes,
+    exceptMime String
+) Result<void, String> {
+    const mimes = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING",
+        "STRING", "TEXT"]
+    for mime in mimes {
+        if mime == exceptMime continue
+        const data = body.Copy() else { return .Err("out of memory") }
+        addClipPayload(&submission, mime, $data)
+    }
+    .Ok()
+}
+
+fn textClipboard(body String, args gojson.Decoder)
+Result<clipboardSubmission, String> {
+    const amount = format.U64(text.ByteLen(body))
+    var submission = newClipSubmission(amount + " characters of text")
+    const plain = bytes.FromText(body)
+    addClipText(&submission, plain, "") else why { return .Err(why) }
+    match argumentText(args, "html") {
+        Some(html): {
+            const data = bytes.FromText(html)
+            addClipPayload(&submission, "text/html", $data)
+        }
+        None: {}
+    }
+    .Ok(submission)
+}
+
+fn clipFileUri(path String) Result<String, String> {
+    // SAFETY: the URI and its result belong to this call only.
+    unsafe {
+        const name = daemonCString(path)
+        if isNull(name) return .Err("out of memory")
+        const uri = clipUriFromFile(name, null<*u8>(), null<*void>())
+        nativeFree(name)
+        if isNull(uri) return .Err("bad path")
+        const encoded = nativeText(uri)
+        nativeFree(uri)
+        return .Ok(encoded)
+    }
+}
+
+fn clipFileMime(path String, data bytes.Bytes) String {
+    const length = data.Len() else { return "application/octet-stream" }
+    const size = usize.From(length)
+    // SAFETY: GLib borrows exactly size bytes and a terminated filename.
+    unsafe {
+        const name = daemonCString(path)
+        if isNull(name) return "application/octet-stream"
+        const buffer = nativeAllocate(size + 1)
+        const mime = guessClipMime(name, buffer, data, size, length)
+        nativeFree(buffer)
+        nativeFree(name)
+        return mime
+    }
+}
+
+fn guessClipMime(
+    name *const u8,
+    buffer *u8,
+    data bytes.Bytes,
+    size usize,
+    length u64
+) String {
+    // SAFETY: the caller holds the name and buffer until the query returns.
+    unsafe {
+        data.CopyToRaw(buffer, length) else {
+            return "application/octet-stream"
+        }
+        const kind = clipContentType(name, buffer, size, null<*void>())
+        if isNull(kind) return "application/octet-stream"
+        const mime = clipTypeMime(kind)
+        nativeFree(kind)
+        if isNull(mime) return "application/octet-stream"
+        const value = nativeText(mime)
+        nativeFree(mime)
+        return value
+    }
+}
+
+fn addFileUris(
+    &submission clipboardSubmission,
+    uris String,
+    gnome String
+) void {
+    const textData = bytes.FromText(uris)
+    const gnomeData = bytes.FromText(gnome)
+    addClipPayload(&submission, "text/uri-list", $textData)
+    addClipPayload(&submission, "x-special/gnome-copied-files", $gnomeData)
+}
+
+fn singleFileClipboard(raw String) Result<clipboardSubmission, String> {
+    const file = expandClipPath(raw)
+    const info = linux.Status(file) else {
+        return .Err("there is no file at that path")
+    }
+    if !info.IsRegular() return .Err("there is no file at that path")
+    if info.Size > clipboardLimit() return .Err("the file is larger than 64 MB")
+    const data = fs.ReadBytesSync(file, clipboardLimit()) else {
+        return .Err("there is no file at that path")
+    }
+    const mime = clipFileMime(file, data)
+    const uri = clipFileUri(file) else why { return .Err(why) }
+    const description = paths.FileName(file) + " (" + mime + ")"
+    var submission = newClipSubmission(description)
+    addFileContents(&submission, mime, data) else why { return .Err(why) }
+    addFileUris(&submission, uri + "\r\n", "copy\n" + uri)
+    .Ok(submission)
+}
+
+fn addFileContents(
+    &submission clipboardSubmission,
+    mime String,
+    body bytes.Bytes
+) Result<void, String> {
+    const isText = text.StartsWith(mime, "text/")
+    if isText || text.StartsWith(mime, "image/") {
+        const data = body.Copy() else { return .Err("out of memory") }
+        addClipPayload(&submission, mime, $data)
+    }
+    if isText {
+        match body.Text() {
+            Ok(_): { return addClipText(&submission, body, mime) }
+            Err(_): {}
+        }
+    }
+    .Ok()
+}
+
+fn listClipboard(args gojson.Decoder, list gojson.Value)
+Result<clipboardSubmission, String> {
+    match args.Kind(list) {
+        List: {}
+        _: { return .Err("files must be a list of paths") }
+    }
+    var items = args.Items(list)
+    var count u64 = 0
+    var uris = text.NewBuilder()
+    var gnome = text.NewBuilder()
+    putIntent(&gnome, "copy")
+    while items.Next(args) {
+        count += 1
+        const name = agent.TextOf(args, items.Value) else { continue }
+        const path = expandClipPath(name)
+        match linux.Status(path) {
+            Ok(_): {}
+            Err(_): { return .Err("there is nothing at " + path) }
+        }
+        const uri = clipFileUri(path) else { continue }
+        putIntent(&uris, uri + "\r\n")
+        putIntent(&gnome, "\n" + uri)
+    }
+    if count == 0 return .Err("files must be a list of paths")
+    const listUris = uris.Finish() else { return .Err("out of memory") }
+    const gnomeUris = gnome.Finish() else { return .Err("out of memory") }
+    var submission = newClipSubmission(format.U64(count) + " files")
+    addFileUris(&submission, listUris, gnomeUris)
+    .Ok(submission)
+}
+
+fn clipboardSubmissionOf(args gojson.Decoder)
+Result<clipboardSubmission, String> {
+    match argumentText(args, "text") {
+        Some(value): { return textClipboard(value, args) }
+        None: {}
+    }
+    match argumentText(args, "file") {
+        Some(value): { return singleFileClipboard(value) }
+        None: {}
+    }
+    const files = agent.Member(args, args.Root(), "files") else {
+        return .Err("give text, file or files")
+    }
+    listClipboard(args, files)
+}
+
+fn clipboardSet(&bus busservice.Bus, &state controlService, source String)
+agent.Outcome {
+    const args = agent.ReadDocument(source) else {
+        return agent.Failure("invalid arguments")
+    }
+    const selected = clipboardSubmissionOf(args) else why {
+        return agent.Failure(why)
+    }
+    var submission = selected
+    const opened = displayConnection(&state.display) else why {
+        return agent.Failure(why)
+    }
+    var link = opened
+    const fd = link.connection.Descriptor()
+    const result = runClipboardSet(&bus, &state, &link, fd, &submission)
+    state.display.link = .Some(link)
+    result
+}
+
+fn runClipboardSet(
+    &bus busservice.Bus,
+    &state controlService,
+    &link displayLink,
+    fd i32,
+    &submission clipboardSubmission
+) agent.Outcome {
+    if !watchClipboardSocket(&bus, &state, fd) {
+        return agent.Failure(clipTransferFailure())
+    }
+    const items = replace submission.items with
+    collections.NewQueue<clipboardData>()
+    const first = text.Copy(submission.first)
+    advertiseClipboard(&link, $items, first) else why {
+        return agent.Failure(why)
+    }
+    agent.Done("copied " + submission.description +
+        "; the clipboard now offers it, read back. Paste it with the keys " +
+        "ctrl+v in the focused window.")
+}

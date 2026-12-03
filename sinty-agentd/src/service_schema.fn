@@ -1,0 +1,180 @@
+package main
+
+import sinty.agent
+import std.text
+import texts
+
+extern c fn parseIntrospection(xml *const u8, error *void) *ServiceNode
+as g_dbus_node_info_new_for_xml
+extern c fn dropServiceNode(value *ServiceNode) void
+as g_dbus_node_info_unref
+
+// Object data owned by a GDBusNodeInfo.
+struct ServiceNode {
+    // Atomic reference count.
+    Refs i32
+    // Object path, relative for children.
+    Path *const u8
+    // Null-terminated interface pointers.
+    Interfaces *const *const u8
+    // Null-terminated child pointers.
+    Children *const *const u8
+}
+
+// Interface data within a GDBusNodeInfo.
+struct ServiceInterface {
+    // Atomic reference count.
+    Refs i32
+    // Fully qualified interface name.
+    Name *const u8
+    // Null-terminated method pointers.
+    Methods *const *const u8
+    // Null-terminated signal pointers.
+    Signals *const *const u8
+    // Null-terminated property pointers.
+    Properties *const *const u8
+}
+
+// Method data within an interface.
+struct ServiceMethod {
+    // Atomic reference count.
+    Refs i32
+    // Unqualified method name.
+    Name *const u8
+    // Null-terminated input arguments.
+    Inputs *const *const u8
+    // Null-terminated output arguments.
+    Outputs *const *const u8
+}
+
+// Signal data within an interface.
+struct ServiceSignal {
+    // Atomic reference count.
+    Refs i32
+    // Unqualified signal name.
+    Name *const u8
+}
+
+// Property data within an interface.
+struct ServiceProperty {
+    // Atomic reference count.
+    Refs i32
+    // Unqualified property name.
+    Name *const u8
+    // D-Bus type signature.
+    Signature *const u8
+    // GIO property access flags.
+    Flags u32
+}
+
+// Argument data within a method.
+struct ServiceArgument {
+    // Atomic reference count.
+    Refs i32
+    // Argument name.
+    Name *const u8
+    // D-Bus type signature.
+    Signature *const u8
+}
+
+fn serviceInterfaces(values *const *const u8) texts.List {
+    var rendered = texts.NewList()
+    // SAFETY: the parsed node owns this null-terminated pointer vector.
+    unsafe {
+        if isNull(values) return rendered
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const item = pointerCast<*const ServiceInterface>(*(values + index))
+            index += 1
+            const name = nativeText((*item).Name)
+            if text.StartsWith(name, "org.freedesktop.DBus.") continue
+            const calls = serviceMethods((*item).Methods)
+            const signals = serviceSignals((*item).Signals)
+            const properties = serviceProperties((*item).Properties)
+            rendered.Append("{\"name\":" + agent.Quote(name) +
+                ",\"methods\":" + workList(calls) +
+                ",\"properties\":" + workList(properties) +
+                ",\"signals\":" + workList(signals) + "}")
+        }
+    }
+    rendered
+}
+
+fn serviceMethods(values *const *const u8) texts.List {
+    var rendered = texts.NewList()
+    // SAFETY: the live interface owns the array and each method.
+    unsafe {
+        if isNull(values) return rendered
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const item = pointerCast<*const ServiceMethod>(*(values + index))
+            const name = nativeText((*item).Name)
+            const input = serviceArguments((*item).Inputs)
+            const output = serviceArguments((*item).Outputs)
+            rendered.Append("{\"name\":" + agent.Quote(name) +
+                ",\"in\":" + workList(input) + ",\"out\":" +
+                workList(output) + "}")
+            index += 1
+        }
+    }
+    rendered
+}
+
+fn serviceArguments(values *const *const u8) texts.List {
+    var rendered = texts.NewList()
+    // SAFETY: the live method owns the array and each argument.
+    unsafe {
+        if isNull(values) return rendered
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const item = pointerCast<*const ServiceArgument>(*(values + index))
+            const name = nativeText((*item).Name)
+            const kind = nativeText((*item).Signature)
+            rendered.Append("{\"name\":" + agent.Quote(name) +
+                ",\"type\":" + agent.Quote(kind) + "}")
+            index += 1
+        }
+    }
+    rendered
+}
+
+fn serviceProperties(values *const *const u8) texts.List {
+    var rendered = texts.NewList()
+    // SAFETY: the live interface owns the array and each property.
+    unsafe {
+        if isNull(values) return rendered
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const item = pointerCast<*const ServiceProperty>(*(values + index))
+            const name = nativeText((*item).Name)
+            const kind = nativeText((*item).Signature)
+            const access = propertyAccess((*item).Flags)
+            rendered.Append("{\"name\":" + agent.Quote(name) +
+                ",\"type\":" + agent.Quote(kind) +
+                ",\"access\":" + agent.Quote(access) + "}")
+            index += 1
+        }
+    }
+    rendered
+}
+
+fn propertyAccess(flags u32) String {
+    if flags == 1 return "read"
+    if flags == 2 return "write"
+    "readwrite"
+}
+
+fn serviceSignals(values *const *const u8) texts.List {
+    var rendered = texts.NewList()
+    // SAFETY: the live interface owns the array and each signal.
+    unsafe {
+        if isNull(values) return rendered
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const item = pointerCast<*const ServiceSignal>(*(values + index))
+            rendered.Append(agent.Quote(nativeText((*item).Name)))
+            index += 1
+        }
+    }
+    rendered
+}

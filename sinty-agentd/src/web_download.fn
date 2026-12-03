@@ -1,0 +1,262 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.format
+import std.text
+import texts
+
+extern c fn parseWebUri(uri *const u8, flags u32, failure *void) *void
+as g_uri_parse
+extern c fn releaseWebUri(uri *void) void as g_uri_unref
+extern c fn webUriPath(uri *void) *const u8 as g_uri_get_path
+extern c fn decodeWebUri(uri *const u8, invalid *const u8) *u8
+as g_uri_unescape_string
+
+fn userWebDirectory(kind i32, fallback String) String {
+    // SAFETY: GLib owns both directory strings for the process lifetime.
+    unsafe {
+        const directory = specialDirectory(kind)
+        if !isNull(directory) return nativeText(directory)
+        return nativeText(homeDirectory()) + "/" + fallback
+    }
+}
+
+fn webDownloadFolder(args gojson.Decoder) String {
+    match argumentText(args, "folder") {
+        Some(path): expandClipPath(path)
+        None: userWebDirectory(2, "Downloads")
+    }
+}
+
+fn webDownloadLimit() u64 { 536870912 }
+
+fn prepareWebFile(
+    reply webResponseInfo,
+    size u64,
+    folder String,
+    name String
+) Result<webFile, String> {
+    if reply.status >= 400 {
+        return .Err("the site answered with error " + format.U32(reply.status))
+    }
+    if size >= webDownloadLimit() return .Err("the file is larger than 512 MB")
+    openWebFile(folder, webFileName(name, reply.url, reply.mime))
+}
+
+fn webFileOutcome(save webSave, written bool) agent.Outcome {
+    linux.CloseDescriptor(save.file.fd)
+    if !written {
+        removeWebStage(save.file.stage)
+        return agent.Failure("the file could not be written there")
+    }
+    const path = publishWebFile(save.file) else why {
+        removeWebStage(save.file.stage)
+        return agent.Failure(why)
+    }
+    agent.Done("{\"path\":" + agent.Quote(path) + ",\"mime\":" +
+        agent.Quote(save.details.mime) + ",\"bytes\":" + format.U64(save.size) +
+        ",\"from\":" + agent.Quote(save.details.url) + "}")
+}
+
+fn webFileName(raw String, url String, mime String) String {
+    const proposed = if raw == "" { inferWebName(url) } else { text.Copy(raw) }
+    const filtered = texts.Replace(proposed, "/", "")
+    var clean = text.NewBuilder()
+    var start u64 = 0
+    var i u64 = 0
+    const size = text.ByteLen(filtered)
+    while i < size {
+        const ch = texts.ByteAt(filtered, i)
+        if ch < 32 || ch == 92 {
+            putIntent(&clean, texts.Slice(filtered, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    putIntent(&clean, texts.Slice(filtered, start, size))
+    const result = clean.Finish() else { return "download" }
+    const trimmed = trimGuide(result, " .")
+    var name = "download"
+    if trimmed != "" {
+        const size = text.ByteLen(trimmed)
+        const limit u64 = 120 if size > 120 else size
+        name = truncatedClipText(trimmed, limit)
+    }
+    const extension = webFileExtension(mime)
+    if extension != "" && !text.Contains(name, ".") {
+        name += "." + extension
+    }
+    name
+}
+
+fn inferWebName(url String) String {
+    // SAFETY: the parsed URI owns the borrowed path.
+    unsafe {
+        const address = daemonCString(url)
+        if isNull(address) return ""
+        const uri = parseWebUri(address, 0, null<*void>())
+        nativeFree(address)
+        if isNull(uri) return ""
+        const path = nativeText(webUriPath(uri))
+        releaseWebUri(uri)
+        const parts = texts.Split(path, 47)
+        var index = parts.Len() - 1
+        while index > 0 && parts.Is(index, "") { index -= 1 }
+        return unescapeWebAddress(parts.At(index))
+    }
+}
+
+fn unescapeWebAddress(raw String) String {
+    // SAFETY: the decoder returns an owned GLib string.
+    unsafe {
+        const source = daemonCString(raw)
+        if isNull(source) return text.Copy(raw)
+        const decoded = decodeWebUri(source, null<*const u8>())
+        nativeFree(source)
+        if isNull(decoded) return text.Copy(raw)
+        const result = nativeText(decoded)
+        nativeFree(decoded)
+        return result
+    }
+}
+
+fn webFileExtension(mime String) String {
+    if text.StartsWith(mime, "image/") {
+        const ext = clipboardExtension(mime)
+        return ext if ext != "img" else ""
+    }
+    if text.StartsWith(mime, "application/pdf") return "pdf"
+    if text.StartsWith(mime, "text/plain") return "txt"
+    if text.StartsWith(mime, "text/html") return "html"
+    if text.StartsWith(mime, "application/zip") return "zip"
+    webMediaExtension(mime)
+}
+
+fn webMediaExtension(mime String) String {
+    if text.StartsWith(mime, "audio/mpeg") return "mp3"
+    if text.StartsWith(mime, "video/mp4") return "mp4"
+    if text.StartsWith(mime, "application/json") return "json"
+    ""
+}
+
+struct webFile {
+    fd i32
+    stage String
+    folder String
+    base String
+}
+
+struct webSave {
+    file webFile
+    details webResponseInfo
+    size u64
+}
+
+extern c fn webTemporary(name *u8, flags i32, mode i32) i32 as g_mkstemp_full
+extern c fn webFileMove(
+    source *void,
+    target *void,
+    flags i32,
+    cancel *void,
+    progress *void,
+    attachment *void,
+    &error GioFailure
+) i32 as g_file_move
+extern c fn ioErrorDomain() u32 as g_io_error_quark
+
+fn openWebFile(folder String, base String) Result<webFile, String> {
+    // SAFETY: mkdir borrows directory; mkstemp edits the owned template.
+    unsafe {
+        const directory = daemonCString(folder)
+        if isNull(directory) return .Err("out of memory")
+        discard makeParents(directory, 493)
+        nativeFree(directory)
+        const pattern = daemonCString(folder + "/.sinty-download-XXXXXX")
+        if isNull(pattern) return .Err("out of memory")
+        const closeOnExec i32 = 524288
+        const flags = linux.ReadWriteFlag() | closeOnExec
+        const fd = webTemporary(pattern, flags, 420)
+        if fd < 0 {
+            nativeFree(pattern)
+            return .Err("the file could not be written there")
+        }
+        const path = nativeText(pattern)
+        nativeFree(pattern)
+        return .Ok(webFile {
+            fd = fd stage = path
+            folder = text.Copy(folder) base = text.Copy(base)
+        })
+    }
+}
+
+fn discardWebFile(file webFile) void {
+    linux.CloseDescriptor(file.fd)
+    removeWebStage(file.stage)
+}
+
+fn removeWebStage(path String) void {
+    // The failed transfer is the reported error.
+    discard linux.RemovePath(path)
+}
+
+fn publishWebFile(file webFile) Result<String, String> {
+    var number u32 = 1
+    while number <= 1000 {
+        const name = numberedWebName(file.base, number)
+        const path = file.folder + "/" + name
+        const result = moveWebStage(file.stage, path)
+        if result == 0 return .Ok(path)
+        if result < 0 return .Err("the file could not be written there")
+        number += 1
+    }
+    .Err("the file could not be written there")
+}
+
+fn moveWebStage(staged String, path String) i32 {
+    // SAFETY: GFile copies both paths and each owned object is released here.
+    unsafe {
+        const from = daemonCString(staged)
+        const to = daemonCString(path)
+        if isNull(from) || isNull(to) {
+            nativeFree(from)
+            nativeFree(to)
+            return -1
+        }
+        const source = bridgeFile(from)
+        const target = bridgeFile(to)
+        nativeFree(from)
+        nativeFree(to)
+        const result = moveWebFile(source, target)
+        releaseFile(source)
+        releaseFile(target)
+        return result
+    }
+}
+
+fn moveWebFile(source *void, target *void) i32 {
+    // SAFETY: both GFile objects and the error slot are live through move.
+    unsafe {
+        var problem = GioFailure { Error = null<*GioError>() }
+        const none = null<*void>()
+        const noCopyFallback i32 = 16
+        if webFileMove(source, target, noCopyFallback, none, none, none,
+            &problem) != 0 { return 0 }
+        if isNull(problem.Error) return -1
+        const exists = (*problem.Error).Domain == ioErrorDomain() &&
+            (*problem.Error).Code == 2
+        freeGioError(problem.Error)
+        return 1 if exists else -1
+    }
+}
+
+fn numberedWebName(base String, number u32) String {
+    if number == 1 return text.Copy(base)
+    var dot = text.ByteLen(base)
+    while dot != 0 && texts.ByteAt(base, dot - 1) != 46 { dot -= 1 }
+    const end = text.ByteLen(base)
+    const cut = end if dot == 0 else dot - 1
+    texts.Slice(base, 0, cut) + " (" + format.U32(number) + ")" +
+        texts.Slice(base, cut, end)
+}

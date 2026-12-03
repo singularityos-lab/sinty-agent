@@ -1,0 +1,189 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+struct pastConversation {
+    id String
+    time i64
+    first String
+    turns i32
+    order i32
+}
+
+fn conversations(directory String, args gojson.Decoder) agent.Outcome {
+    const path = directory + "/conversations"
+    match argumentText(args, "id") {
+        Some(id): readConversation(path, id)
+        None: listConversations(path, argumentOrEmpty(args, "query"))
+    }
+}
+
+fn readConversation(path String, id String) agent.Outcome {
+    if !agent.ValidId(id) return agent.Failure("no such conversation")
+    const root = linux.OpenRoot(path) else {
+        return agent.Failure("no such conversation")
+    }
+    const result = readRootText(root, id + ".json")
+    root.Close()
+    match result {
+        Ok(raw): agent.Done(conversationText(raw))
+        Err(_): agent.Failure("no such conversation")
+    }
+}
+
+fn listConversations(path String, query String) agent.Outcome {
+    const root = linux.OpenRoot(path) else { return agent.Done("[]") }
+    var found = collections.NewQueue<pastConversation>()
+    collectConversations(&found, root, texts.Lower(query))
+    root.Close()
+    var listed = texts.NewList()
+    while listed.Len() < 20 {
+        match nextConversation(&found) {
+            Some(row): { listed.Append(conversationSummary(row)) }
+            None: { break }
+        }
+    }
+    agent.Done(workList(listed))
+}
+
+fn collectConversations(
+    &found collections.Queue<pastConversation>,
+    root linux.Root,
+    lower String
+) void {
+    // SAFETY: the proc alias stays pinned by the live root descriptor.
+    unsafe {
+        const path = daemonCString("/proc/self/fd/" +
+            format.I32(root.Descriptor))
+        if isNull(path) return
+        const stream = openDescriptorDirectory(path, 0, null<*void>())
+        nativeFree(path)
+        if isNull(stream) return
+        while true {
+            const raw = nextDescriptorName(stream)
+            if isNull(raw) break
+            const name = nativeText(raw)
+            if !text.EndsWith(name, ".json") continue
+            const contents = readRootText(root, name) else { continue }
+            const id = texts.Slice(name, 0, text.ByteLen(name) - 5)
+            const rawText = conversationText(contents)
+            const summary = readConversationSummary(rawText, id, lower)
+            else { continue }
+            var ordered = summary
+            ordered.order = found.Len()
+            found.Enqueue($ordered)
+        }
+        closeDescriptorDirectory(stream)
+    }
+}
+
+fn readConversationSummary(raw String, id String, query String)
+Result<pastConversation, String> {
+    const decoder = agent.ReadDocument(raw) else { return .Err("invalid") }
+    const list = agent.Member(decoder, decoder.Root(), "turns") else {
+        return .Err("no turns")
+    }
+    if !agent.IsList(decoder, list) return .Err("no turns")
+    var items = decoder.Items(list)
+    var row = pastConversation {
+        id = text.Copy(id) time = 0 first = "" turns = 0 order = 0
+    }
+    var matched = query == ""
+    while items.Next(decoder) {
+        const turn = items.Value
+        if !agent.IsObject(decoder, turn) return .Err("not a turn")
+        const time = conversationTime(decoder, turn) else why {
+            return .Err(why)
+        }
+        const user = goalText(decoder, turn, "user") else why {
+            return .Err(why)
+        }
+        const answer = goalText(decoder, turn, "answer") else why {
+            return .Err(why)
+        }
+        if row.turns == 0 { row.first = shortGoalText(user, 160) }
+        row.time = time
+        row.turns += 1
+        if !matched { matched = conversationMentions(user, answer, query) }
+    }
+    if row.turns == 0 || !matched return .Err("no matching conversation")
+    .Ok(row)
+}
+
+fn conversationMentions(user String, answer String, lower String) bool {
+    text.Contains(texts.Lower(user), lower) ||
+        text.Contains(texts.Lower(answer), lower)
+}
+
+fn conversationTime(decoder gojson.Decoder, item gojson.Value)
+Result<i64, String> {
+    const token = agent.Member(decoder, item, "time") else { return .Ok(0) }
+    const written = match decoder.Kind(token) {
+        Text: decoder.Unquote(token)
+        Number: agent.RawOf(decoder, token)
+        _: { return .Err("invalid time") }
+    }
+    match parse.I64(written) {
+        Ok(value): { return .Ok(value) }
+        Err(_): {}
+    }
+    const number = parse.F64(written) else { return .Err("invalid time") }
+    const exact = i64.From(number) else { return .Err("invalid time") }
+    .Ok(exact)
+}
+
+fn nextConversation(&found collections.Queue<pastConversation>)
+Option<pastConversation> {
+    var count = found.Len()
+    var best Option<pastConversation> = .None
+    while count > 0 {
+        count -= 1
+        match found.Dequeue() {
+            Some(row): {
+                const prior = replace best with .None
+                best = insertConversation(&found, $prior, $row)
+            }
+            None: { break }
+        }
+    }
+    best
+}
+
+fn insertConversation(
+    &found collections.Queue<pastConversation>,
+    $prior Option<pastConversation>,
+    $row pastConversation
+) Option<pastConversation> {
+    match prior {
+        Some(other): {
+            if row.time > other.time ||
+                (row.time == other.time && row.order < other.order) {
+                found.Enqueue($other)
+                return .Some($row)
+            }
+            found.Enqueue($row)
+            return .Some($other)
+        }
+        None: .Some($row)
+    }
+}
+
+fn conversationSummary(row pastConversation) String {
+    "{\"id\":" + agent.Quote(row.id) + ",\"time\":" + format.I64(row.time) +
+        ",\"first\":" + agent.Quote(row.first) + ",\"turns\":" +
+        format.I32(row.turns) + "}"
+}
+
+fn conversationText(contents String) String {
+    match text.Find(contents, "\0") {
+        Some(end): texts.Slice(contents, 0, end)
+        None: text.Copy(contents)
+    }
+}

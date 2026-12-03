@@ -1,0 +1,241 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.parse
+import std.text
+import texts
+
+extern c fn localDate(y i32, m i32, d i32, h i32, n i32, s f64)
+*void as g_date_time_new_local
+extern c fn dateUnix(value *void) i64 as g_date_time_to_unix
+extern c fn dateFree(value *void) void as g_date_time_unref
+extern c fn asciiDouble(s *const u8, end *void) f64 as g_ascii_strtod
+
+fn goalTool(name String) bool {
+    name == "goals_list" || name == "goal_start" ||
+        name == "goal_note" || name == "goal_done"
+}
+
+fn runGoalTool(directory String, name String, args gojson.Decoder)
+agent.Outcome {
+    const path = goalStore(directory)
+    if name == "goals_list" { return listGoals(path) }
+    const id = requiredText(args, "id") else why { return agent.Failure(why) }
+    if name == "goal_start" { return startGoal(path, id, args) }
+    const field = "note" if name == "goal_note" else "result"
+    const body = requiredText(args, field) else why {
+        return agent.Failure(why)
+    }
+    changeGoal(path, id, field, body)
+}
+
+fn listGoals(path String) agent.Outcome {
+    var goals = loadGoals(path)
+    var items = texts.NewList()
+    while true {
+        match goals.Dequeue() {
+            Some(goal): { items.Append(goalJson(goal, 10)) }
+            None: { break }
+        }
+    }
+    agent.Done("{\"goals\":" + workList(items) + "}")
+}
+
+fn startGoal(path String, id String, args gojson.Decoder) agent.Outcome {
+    if !agent.ValidId(id) {
+        return agent.Failure("the id may hold only letters, digits, - and _")
+    }
+    const body = requiredText(args, "goal") else why {
+        return agent.Failure(why)
+    }
+    var goal = newGoal(id, body)
+    const every = goalPace(args)
+    if every < 0 return agent.Failure("every_minutes must be 1 or more")
+    const until = argumentOrEmpty(args, "until")
+    const deadline = goalDeadline(until) else why { return agent.Failure(why) }
+    goal.every = every
+    goal.deadline = deadline
+    goal.until = until
+    goal.created = goalNow()
+    goal.title = match argumentText(args, "title") {
+        Some(title): title
+        None: text.Copy(id)
+    }
+    saveNewGoal(path, goal)
+}
+
+fn goalPace(args gojson.Decoder) i64 {
+    const value = agent.Member(args, args.Root(), "every_minutes") else {
+        return 0
+    }
+    match agent.IntegerOf(args, value) {
+        Ok(number): { return number }
+        Err(_): {}
+    }
+    match args.Kind(value) {
+        Number: truncatedPace(agent.RawOf(args, value))
+        _: 0
+    }
+}
+
+fn truncatedPace(written String) i64 {
+    // SAFETY: GLib reads a NUL-terminated number and ignores the null end.
+    unsafe {
+        const raw = daemonCString(written)
+        if isNull(raw) return 0
+        const value = asciiDouble(raw, null<*void>())
+        nativeFree(raw)
+        const integer = i64.From(truncateNumber(value)) else { return 0 }
+        return integer
+    }
+}
+
+fn goalDeadline(until String) Result<i64, String> {
+    if until == "" return .Ok(0)
+    const deadline = parseGoalDate(until) else {
+        return .Err("until must look like 2026-12-31 18:00")
+    }
+    if deadline <= goalNow() return .Err("until is already past")
+    .Ok(deadline)
+}
+
+fn parseGoalDate(written String) Result<i64, String> {
+    if !goalDateShape(written) return .Err("invalid date")
+    const y = datePart(written, 0, 4) else { return .Err("invalid year") }
+    const m = datePart(written, 5, 7) else { return .Err("invalid month") }
+    const d = datePart(written, 8, 10) else { return .Err("invalid day") }
+    const h = datePart(written, 11, 13) else { return .Err("invalid hour") }
+    const n = datePart(written, 14, 16) else { return .Err("invalid minute") }
+    // SAFETY: the successful constructor returns an owned date.
+    unsafe {
+        const date = localDate(y, m, d, h, n, 0.0)
+        if isNull(date) return .Err("invalid date")
+        const value = dateUnix(date)
+        dateFree(date)
+        return .Ok(value)
+    }
+}
+
+fn goalDateShape(written String) bool {
+    text.ByteLen(written) == 16 && texts.ByteAt(written, 4) == 45 &&
+        texts.ByteAt(written, 7) == 45 && texts.ByteAt(written, 10) == 32 &&
+        texts.ByteAt(written, 13) == 58
+}
+
+fn datePart(written String, start u64, end u64) Result<i32, String> {
+    const value = parse.I64(texts.Slice(written, start, end)) else {
+        return .Err("not a number")
+    }
+    const narrow = i32.From(value) else { return .Err("not a number") }
+    .Ok(narrow)
+}
+
+fn saveNewGoal(path String, goal goalRecord) agent.Outcome {
+    var prior = loadGoals(path)
+    var items = texts.NewList()
+    while true {
+        match prior.Dequeue() {
+            Some(row): {
+                if row.id != goal.id {
+                    items.Append(goalJson(row, row.notes.Len()))
+                }
+            }
+            None: { break }
+        }
+    }
+    items.Append(goalJson(goal, 0))
+    if !writeWorkList(path, items) {
+        return agent.Failure("cannot write the goals")
+    }
+    verifyNewGoal(path, goal)
+}
+
+fn verifyNewGoal(path String, goal goalRecord) agent.Outcome {
+    var goals = loadGoals(path)
+    while true {
+        match goals.Dequeue() {
+            Some(row): {
+                if row.id == goal.id {
+                    return newGoalReply(row)
+                }
+            }
+            None: { break }
+        }
+    }
+    agent.Failure("NOT DONE: the goal is not in the list after saving")
+}
+
+fn newGoalReply(goal goalRecord) agent.Outcome {
+    if goal.status != "active" {
+        return agent.Failure("NOT DONE: the goal did not save as active")
+    }
+    var pace = "continuing turn after turn"
+    if goal.every > 0 {
+        pace = "checking every " + format.I64(goal.every) + " minutes"
+    }
+    agent.Done("goal " + goal.id + " saved and active, read back: it starts" +
+        " within a minute and keeps " + pace + " in the background, also" +
+        " after a restart, until goal_done")
+}
+
+fn changeGoal(path String, id String, field String, body String)
+agent.Outcome {
+    var goals = loadGoals(path)
+    var items = texts.NewList()
+    var amended Option<goalRecord> = .None
+    var found = false
+    while true {
+        match goals.Dequeue() {
+            Some(row): {
+                var goal = row
+                const selected = !found && goal.id == id
+                if selected { updateGoalRecord(&goal, field, body) }
+                items.Append(goalJson(goal, goal.notes.Len()))
+                if selected {
+                    found = true
+                    amended = .Some(goal)
+                }
+            }
+            None: { break }
+        }
+    }
+    match amended {
+        Some(goal): {
+            if !writeWorkList(path, items) {
+                return agent.Failure("cannot write the goals")
+            }
+            return goalChangeReply(goal, field)
+        }
+        None: agent.Failure("no such goal")
+    }
+}
+
+fn updateGoalRecord(&goal goalRecord, field String, body String) void {
+    if field == "note" {
+        var kept = lastGoalNotes(goal.notes, 199)
+        kept.Append(goalNoteJson(goalNow(), shortGoalText(body, 4000)))
+        goal.notes = kept
+        return
+    }
+    goal.status = "done"
+    goal.result = text.Copy(body)
+}
+
+fn goalChangeReply(goal goalRecord, field String) agent.Outcome {
+    if field == "note" {
+        const total = format.I64(i64.From(goal.notes.Len()))
+        return agent.Done("noted on goal " + goal.id + " (" + total + " notes)")
+    }
+    announceGoal(goal, "Done")
+    agent.Done("goal " + goal.id + " is done and the user was told")
+}
+
+fn announceGoal(goal goalRecord, heading String) void {
+    var name = text.Copy(goal.title)
+    if name == "" { name = text.Copy(goal.id) }
+    discard showNotification(announcement {
+        title = heading + ": " + name body = shortGoalText(goal.result, 400)
+    })
+}

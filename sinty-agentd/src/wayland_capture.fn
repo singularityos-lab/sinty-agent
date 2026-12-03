@@ -1,0 +1,311 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+import wayland
+
+struct captureFrame {
+    object u32
+    preview bool
+    format u32
+    width u32
+    height u32
+    stride u32
+    invert bool
+    announced bool
+    ready bool
+    failed bool
+}
+
+struct captureTarget {
+    object u32
+    x i32
+    y i32
+    width i32
+    preview bool
+}
+
+fn newCaptureFrame(object u32, preview bool) captureFrame {
+    captureFrame {
+        object = object preview = preview format = 0 width = 0 height = 0
+        stride = 0 invert = false announced = false ready = false
+        failed = false
+    }
+}
+
+fn captureRedFirst(formatCode u32) bool {
+    formatCode == 875709016 || formatCode == 875708993
+}
+
+fn captureFormatUsable(formatCode u32) bool {
+    formatCode == 0 || formatCode == 1 || captureRedFirst(formatCode)
+}
+
+fn captureEvent(&frame captureFrame, event wayland.Event) void {
+    var args = wayland.ArgsOf(event)
+    if event.Opcode == 0 {
+        const formatCode = args.U32()
+        const width = args.U32()
+        const height = args.U32()
+        const stride = args.U32()
+        if args.Short { frame.failed = true }
+        const better = !captureFormatUsable(frame.format) &&
+            captureFormatUsable(formatCode)
+        if frame.preview || !frame.announced || better {
+            frame.format = formatCode
+            frame.width = width
+            frame.height = height
+            frame.stride = stride
+            frame.announced = true
+        }
+        return
+    }
+    if event.Opcode == 1 { frame.invert = (args.U32() & 1) != 0 }
+    if event.Opcode == 2 { frame.ready = true }
+    if event.Opcode == 3 { frame.failed = true }
+}
+
+fn waitCapture(&link displayLink, ready bool) bool {
+    var remaining = 500
+    while remaining > 0 {
+        if !displaySync(&link) || link.frame.failed return false
+        if ready && link.frame.ready return true
+        if !ready && link.frame.announced return true
+        linux.Pause(10)
+        remaining -= 1
+    }
+    false
+}
+
+fn captureOutput(
+    &outputs collections.Queue<displayOutput>,
+    name String,
+    named bool
+) Result<captureTarget, String> {
+    var count = outputs.Len()
+    if count == 0 return .Err("the compositor does not allow this")
+    var chosen Option<captureTarget> = .None
+    var first = true
+    while count > 0 {
+        match outputs.Dequeue() {
+            Some(output): {
+                if (!named && first) || (named && name == output.name) {
+                    chosen = .Some(captureTarget {
+                        object = output.object x = output.x y = output.y
+                        width = output.width preview = false
+                    })
+                }
+                outputs.Enqueue($output)
+            }
+            None: { break }
+        }
+        first = false
+        count -= 1
+    }
+    match chosen {
+        Some(target): .Ok(target)
+        None: .Err("no such output")
+    }
+}
+
+fn captureTargetOf(&link displayLink, args gojson.Decoder)
+Result<captureTarget, String> {
+    match windowNumber(args, "window") {
+        Ok(id): {
+            if link.capturePreview == 0 {
+                return .Err("the compositor does not allow this")
+            }
+            const object = windowObject(&link.windows, id)
+            if object == 0 return .Err("no such window")
+            const window = findWindow(&link.windows, object)
+            else why { return .Err(why) }
+            return .Ok(captureTarget {
+                object = object x = window.x y = window.y
+                width = window.width preview = true
+            })
+        }
+        Err(_): {}
+    }
+    if link.captureCopy == 0 {
+        return .Err("the compositor does not allow this")
+    }
+    match argumentText(args, "output") {
+        Some(name): captureOutput(&link.outputs, name, true)
+        None: captureOutput(&link.outputs, "", false)
+    }
+}
+
+fn requestCapture(&link displayLink, target captureTarget) u32 {
+    const object = link.connection.NewId()
+    link.frame = newCaptureFrame(object, target.preview)
+    const preview = target.preview
+    const manager = link.capturePreview if preview else link.captureCopy
+    var request = wayland.NewRequest(manager, 0)
+    request.U32(object)
+    if preview {
+        request.U32(target.object)
+        request.I32(0)
+    } else {
+        request.I32(0)
+        request.U32(target.object)
+    }
+    displaySend(&link, &request)
+    object
+}
+
+fn destroyCapture(&link displayLink, object u32) void {
+    displayCall(&link, object, 1, 0)
+    link.frame = newCaptureFrame(0, false)
+}
+
+fn captureByteSize(frame captureFrame) Result<u64, String> {
+    const stride = u64.From(frame.stride)
+    const height = u64.From(frame.height)
+    if frame.width == 0 || height == 0 || stride < u64.From(frame.width) * 4 {
+        return .Err("cannot allocate the capture")
+    }
+    if stride > 268435456 / height {
+        return .Err("cannot allocate the capture")
+    }
+    .Ok(stride * height)
+}
+
+fn createCaptureBuffer(&link displayLink, fd i32, size u64, frame captureFrame)
+Result<u32, String> {
+    const length = i32.From(size) else {
+        return .Err("cannot allocate the capture")
+    }
+    const width = i32.From(frame.width) else {
+        return .Err("cannot allocate the capture")
+    }
+    const height = i32.From(frame.height) else {
+        return .Err("cannot allocate the capture")
+    }
+    const stride = i32.From(frame.stride) else {
+        return .Err("cannot allocate the capture")
+    }
+    const pool = link.connection.NewId()
+    var make = wayland.NewRequest(link.captureShm, 0)
+    make.U32(pool)
+    make.Pass(fd)
+    make.I32(length)
+    displaySend(&link, &make)
+    const buffer = link.connection.NewId()
+    var allocate = wayland.NewRequest(pool, 0)
+    allocate.U32(buffer)
+    allocate.I32(0)
+    allocate.I32(width)
+    allocate.I32(height)
+    allocate.I32(stride)
+    allocate.U32(frame.format)
+    displaySend(&link, &allocate)
+    displayCall(&link, pool, 1, 0)
+    if link.failed return .Err("cannot allocate the capture")
+    .Ok(buffer)
+}
+
+fn capturePixels(&link displayLink, frame captureFrame)
+Result<own bytes.Bytes, String> {
+    const size = captureByteSize(frame) else why { return .Err(why) }
+    const fd = linux.MemoryFile("sinty-agent", size) else {
+        return .Err("cannot allocate the capture")
+    }
+    const result = copyCaptureBuffer(&link, frame, fd, size)
+    linux.CloseDescriptor(fd)
+    result
+}
+
+fn copyCaptureBuffer(&link displayLink, frame captureFrame, fd i32, size u64)
+Result<own bytes.Bytes, String> {
+    const mapping = linux.Map(fd, 0, size, .ReadWrite) else {
+        return .Err("cannot allocate the capture")
+    }
+    const buffer = createCaptureBuffer(&link, fd, size, frame)
+    else why { return .Err(why) }
+    displayCall(&link, frame.object, 0, buffer)
+    const done = waitCapture(&link, true)
+    displayCall(&link, buffer, 0, 0)
+    if !done return .Err("the capture failed")
+    const data = mapping.Read(0, size) else {
+        return .Err("cannot encode the capture")
+    }
+    .Ok(data)
+}
+
+fn captureScale(width i32, pixels u32, step u64) String {
+    var units = step * 10000
+    if width > 0 {
+        const points = u64.From(width) else { return "1.0000" }
+        const divisor = u64.From(pixels)
+        units = (units * points + divisor / 2) / divisor
+    }
+    const whole = format.U64(units / 10000)
+    const tail = format.U64(units % 10000)
+    whole + "." + texts.Slice("0000", 0, 4 - text.ByteLen(tail)) + tail
+}
+
+fn captureReply(target captureTarget, frame captureFrame, data bytes.Bytes)
+agent.Outcome {
+    const step = captureStep(frame)
+    const image = encodeCapturePNG(frame, data, step) else {
+        return agent.Failure("cannot encode the capture")
+    }
+    const scale = captureScale(target.width, frame.width, step)
+    const meta = "{\"origin_x\":" + displayInteger(target.x) +
+        ",\"origin_y\":" + displayInteger(target.y) +
+        ",\"points_per_image_pixel\":" + scale +
+        ",\"note\":\"screen point = origin + image pixel * " +
+        "points_per_image_pixel\"}"
+    agent.Outcome { Text = meta Failed = false Image = image }
+}
+
+fn readCapture(&link displayLink, target captureTarget) agent.Outcome {
+    if !waitCapture(&link, false) return agent.Failure("the capture failed")
+    if !captureFormatUsable(link.frame.format) {
+        return agent.Failure("unsupported pixel format")
+    }
+    const announced = link.frame
+    const raw = capturePixels(&link, announced) else why {
+        return agent.Failure(why)
+    }
+    var complete = announced
+    complete.invert = link.frame.invert
+    captureReply(target, complete, raw)
+}
+
+fn runCapture(&link displayLink, args gojson.Decoder) agent.Outcome {
+    if link.captureShm == 0 {
+        return agent.Failure("the compositor does not allow this")
+    }
+    if !displaySync(&link) {
+        return agent.Failure("the compositor cannot be reached")
+    }
+    askWindowDetails(&link)
+    if !displaySync(&link) {
+        return agent.Failure("the compositor cannot be reached")
+    }
+    const target = captureTargetOf(&link, args) else why {
+        return agent.Failure(why)
+    }
+    const object = requestCapture(&link, target)
+    const result = readCapture(&link, target)
+    destroyCapture(&link, object)
+    result
+}
+
+fn applyDisplayCapture(&display waylandDesktop, args gojson.Decoder)
+agent.Outcome {
+    const opened = displayConnection(&display) else why {
+        return agent.Failure(why)
+    }
+    var link = opened
+    const result = runCapture(&link, args)
+    display.link = .Some(link)
+    result
+}

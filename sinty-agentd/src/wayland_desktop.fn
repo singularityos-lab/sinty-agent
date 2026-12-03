@@ -1,0 +1,264 @@
+package main
+
+import linux
+import sinty.agent
+import std.collections
+import wayland
+
+struct waylandDesktop {
+    link Option<displayLink>
+    pointerAt Option<pointerPoint>
+}
+
+struct displayLink {
+    connection own wayland.Connection
+    registry u32
+    manager u32
+    process u32
+    tiling u32
+    seat u32
+    xdg u32
+    keyboardManager u32
+    pointerManager u32
+    pointer u32
+    pointerAt Option<pointerPoint>
+    clipboard clipboardLink
+    frame captureFrame
+    captureShm u32
+    capturePreview u32
+    captureCopy u32
+    nextWindow u32
+    windows own collections.Queue<displayWindow>
+    outputs own collections.Queue<displayOutput>
+    failed bool
+}
+
+fn newDisplay() waylandDesktop {
+    waylandDesktop { link = .None pointerAt = .None }
+}
+
+fn connectDisplay() Result<displayLink, String> {
+    const opened = wayland.Connect(wayland.SessionSocket(), 2000) else {
+        return .Err("the compositor cannot be reached")
+    }
+    var connection = opened
+    const registry = wayland.GetRegistry(&connection) else {
+        return .Err("the compositor cannot be reached")
+    }
+    var link = displayLink {
+        connection = connection
+        registry = registry
+        manager = 0 process = 0 tiling = 0 seat = 0 xdg = 0
+        keyboardManager = 0
+        pointerManager = 0 pointer = 0 pointerAt = .None
+        clipboard = newClipboardLink()
+        frame = newCaptureFrame(0, false)
+        captureShm = 0 capturePreview = 0 captureCopy = 0
+        nextWindow = 1
+        windows = collections.NewQueue<displayWindow>()
+        outputs = collections.NewQueue<displayOutput>()
+        failed = false
+    }
+    if !displaySync(&link) { return .Err("the compositor cannot be reached") }
+    bindClipboardDevice(&link)
+    if !displaySync(&link) {
+        return .Err("the compositor cannot be reached")
+    }
+    .Ok(link)
+}
+
+fn displaySync(&link displayLink) bool {
+    if link.failed return false
+    if displayRoundtrip(&link) return true
+    link.failed = true
+    false
+}
+
+fn displayRoundtrip(&link displayLink) bool {
+    const callback = link.connection.NewId()
+    displayCall(&link, 1, 0, callback)
+    const poller = linux.NewPoller() else { return false }
+    poller.Watch(link.connection.Descriptor(), 1) else { return false }
+    const deadline = controlClock() + 2000000
+    while !link.failed {
+        const left = deadline - controlClock()
+        if left <= 0 return false
+        const ready = poller.Wait((left + 999) / 1000) else { return false }
+        if ready.TimedOut return false
+        const arrived = link.connection.Read() else { return false }
+        if applyDisplayEvents(&link, $arrived, callback) {
+            return !link.failed
+        }
+    }
+    false
+}
+
+fn pollDisplayEvents(&link displayLink) bool {
+    if link.failed return false
+    const poller = linux.NewPoller() else { return false }
+    match poller.Watch(link.connection.Descriptor(), 1) {
+        Ok: {}
+        Err(_): { return false }
+    }
+    const ready = poller.Wait(0) else { return false }
+    if ready.TimedOut return true
+    const arrived = link.connection.Read() else {
+        link.failed = true
+        return false
+    }
+    discard applyDisplayEvents(&link, $arrived, 0)
+    !link.failed
+}
+
+fn applyDisplayEvents(
+    &link displayLink,
+    $arrived own collections.Queue<wayland.Event>,
+    callback u32
+) bool {
+    var events = arrived
+    var done = false
+    while !events.IsEmpty() {
+        match events.Dequeue() {
+            Some(event): {
+                if event.Object == callback {
+                    done = true
+                    continue
+                }
+                displayEvent(&link, event)
+            }
+            None: { break }
+        }
+    }
+    done
+}
+
+fn displayEvent(&link displayLink, event wayland.Event) void {
+    if event.Object == link.registry {
+        match wayland.GlobalOf(event, link.registry) {
+            Some(found): { displayBind(&link, found) }
+            None: {}
+        }
+        return
+    }
+    if event.Object == link.manager {
+        newDisplayWindow(&link, event)
+        return
+    }
+    if event.Object == link.process || event.Object == link.tiling {
+        windowDetails(&link, event)
+        return
+    }
+    if link.frame.object != 0 && event.Object == link.frame.object {
+        captureEvent(&link.frame, event)
+        return
+    }
+    if clipDisplayEvent(&link, event) return
+    if event.Object >= 4278190080 {
+        windowEvent(&link, event)
+        return
+    }
+    outputEvent(&link.outputs, event)
+}
+
+fn bindLevel(iface String) u32 {
+    if iface == "wl_seat" || iface == "zsingularity_process_manager_v1" {
+        return 1
+    }
+    if iface == "zwlr_virtual_pointer_manager_v1" ||
+        iface == "zwp_virtual_keyboard_manager_v1" ||
+        iface == "zwlr_data_control_manager_v1" { return 1 }
+    if iface == "wl_shm" || iface == "zsingularity_preview_manager_v1" ||
+        iface == "zwlr_screencopy_manager_v1" { return 1 }
+    if iface == "zsingularity_tiling_manager_v1" return 4
+    if iface == "wl_output" || iface == "zxdg_output_manager_v1" ||
+        iface == "zwlr_foreign_toplevel_manager_v1" {
+        return 3
+    }
+    0
+}
+
+fn displayBind(&link displayLink, found wayland.Global) void {
+    const version = bindLevel(found.Interface)
+    if version == 0 return
+    if found.Interface == "wl_seat" && link.seat != 0 return
+    const registry = link.registry
+    const id = wayland.Bind(&link.connection, registry, found, version) else {
+        link.failed = true
+        return
+    }
+    registerDisplayBinding(&link, found.Interface, id)
+}
+
+fn registerDisplayBinding(&link displayLink, iface String, id u32) void {
+    if iface == "zwlr_foreign_toplevel_manager_v1" { link.manager = id }
+    if iface == "zsingularity_process_manager_v1" { link.process = id }
+    if iface == "zsingularity_tiling_manager_v1" { link.tiling = id }
+    if iface == "zwlr_data_control_manager_v1" { link.clipboard.manager = id }
+    bindDisplayInput(&link, iface, id)
+    bindDisplayCapture(&link, iface, id)
+    if iface == "wl_output" { addDisplayOutput(&link, id) }
+    if iface == "zxdg_output_manager_v1" {
+        link.xdg = id
+        bindDisplayOutputs(&link)
+    }
+}
+
+fn bindDisplayInput(&link displayLink, iface String, id u32) void {
+    if iface == "wl_seat" { link.seat = id }
+    if iface == "zwlr_virtual_pointer_manager_v1" { link.pointerManager = id }
+    if iface == "zwp_virtual_keyboard_manager_v1" { link.keyboardManager = id }
+}
+
+fn bindDisplayCapture(&link displayLink, iface String, id u32) void {
+    if iface == "wl_shm" { link.captureShm = id }
+    if iface == "zsingularity_preview_manager_v1" { link.capturePreview = id }
+    if iface == "zwlr_screencopy_manager_v1" { link.captureCopy = id }
+}
+
+fn displayCall(&link displayLink, object u32, op u16, value u32) void {
+    if object == 0 || link.failed return
+    var request = wayland.NewRequest(object, op)
+    if value != 0 { request.U32(value) }
+    displaySend(&link, &request)
+}
+
+fn displaySend(&link displayLink, &request wayland.Request) void {
+    match link.connection.Send(&request) {
+        Ok: {}
+        Err(_): { link.failed = true }
+    }
+}
+
+fn isWindowRead(name String) bool {
+    name == "windows_list" || name == "outputs_list"
+}
+
+fn displayConnection(&display waylandDesktop) Result<displayLink, String> {
+    const stored = replace display.link with .None
+    match stored {
+        Some(link): .Ok(link)
+        None: connectDisplay()
+    }
+}
+
+fn readDisplay(&display waylandDesktop, name String) agent.Outcome {
+    const opened = displayConnection(&display) else problem {
+        return agent.Failure(problem)
+    }
+    var link = opened
+    const result = runDisplayRead(&link, name)
+    display.link = .Some(link)
+    result
+}
+
+fn runDisplayRead(&link displayLink, name String) agent.Outcome {
+    if !displaySync(&link) {
+        return agent.Failure("the compositor cannot be reached")
+    }
+    if name == "outputs_list" return listDisplayOutputs(&link.outputs)
+    askWindowDetails(&link)
+    if !displaySync(&link) {
+        return agent.Failure("the compositor cannot be reached")
+    }
+    listDisplayWindows(&link.windows)
+}

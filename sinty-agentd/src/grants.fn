@@ -1,0 +1,141 @@
+package main
+
+import std.bytes
+import std.text
+import texts
+
+struct grant {
+    token String
+    expires i64
+    owner String
+    device String
+    label String
+}
+
+struct grantTable {
+    slots [16]grant
+}
+
+fn noGrant() grant {
+    grant { token = "" expires = 0 owner = "" device = "" label = "" }
+}
+
+fn newGrants() grantTable {
+    grantTable {
+        slots = [
+            noGrant(), noGrant(), noGrant(), noGrant(),
+            noGrant(), noGrant(), noGrant(), noGrant(),
+            noGrant(), noGrant(), noGrant(), noGrant(),
+            noGrant(), noGrant(), noGrant(), noGrant()
+        ]
+    }
+}
+
+fn copyGrant(value grant) grant {
+    grant {
+        token = text.Copy(value.token)
+        expires = value.expires
+        owner = text.Copy(value.owner)
+        device = text.Copy(value.device)
+        label = text.Copy(value.label)
+    }
+}
+
+fn grantText(value String) String {
+    if len(value) <= 255 return text.Copy(value)
+    var end u64 = 255
+    while end != 0 {
+        const part = text.Slice(value, 0, end) else {
+            end -= 1
+            continue
+        }
+        return part
+    }
+    ""
+}
+
+fn grantSlot(table grantTable, now i64) usize {
+    var oldest i64 = 9223372036854775807
+    var index usize = 0
+    var selected usize = 0
+    while index < len(table.slots) {
+        const slot = table.slots[index].expires
+        if slot < now || table.slots[index].token == "" return index
+        if slot < oldest {
+            oldest = slot
+            selected = index
+        }
+        index += 1
+    }
+    selected
+}
+
+fn issueGrant(
+    &table grantTable,
+    now i64,
+    owner String,
+    device String
+) Result<String, String> {
+    const raw = bytes.Random(16) else { return .Err("no randomness") }
+    const token = texts.Hex(raw)
+    const index = grantSlot(table, now)
+    table.slots[index] = grant {
+        token = text.Copy(token)
+        expires = now + 900000000
+        owner = grantText(owner)
+        device = grantText(device)
+        label = ""
+    }
+    .Ok(token)
+}
+
+fn tokenMatches(given String, stored String) bool {
+    if len(given) != 32 || len(stored) != 32 return false
+    var offset u64 = 0
+    var difference u64 = 0
+    while offset < 32 {
+        difference = difference | (texts.ByteAt(given, offset) ^
+            texts.ByteAt(stored, offset))
+        offset += 1
+    }
+    difference == 0
+}
+
+fn trimGrant(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && grantSpace(value, start) { start += 1 }
+    while end > start && grantSpace(value, end - 1) { end -= 1 }
+    texts.Slice(value, start, end)
+}
+
+fn grantSpace(value String, at u64) bool {
+    const code = texts.ByteAt(value, at)
+    code == 32 || code == 13
+}
+
+fn redeemGrant(table grantTable, now i64, line String) Option<grant> {
+    if !text.StartsWith(line, "token ") return .None
+    const token = trimGrant(texts.Slice(line, 6, text.ByteLen(line)))
+    if len(token) != 32 return .None
+    var index usize = 0
+    while index < len(table.slots) {
+        if table.slots[index].expires >= now &&
+            tokenMatches(token, table.slots[index].token) {
+            return .Some(copyGrant(table.slots[index]))
+        }
+        index += 1
+    }
+    .None
+}
+
+fn labelGrant(&table grantTable, token String, label String) void {
+    var index usize = 0
+    while index < len(table.slots) {
+        if tokenMatches(token, table.slots[index].token) {
+            table.slots[index].label = grantText(label)
+            return
+        }
+        index += 1
+    }
+}

@@ -1,0 +1,158 @@
+package main
+
+import gojson
+import linux
+import std.format
+import sinty.agent
+import std.fs
+import std.text
+import texts
+
+extern c fn setFile(p *const u8, d *const u8, n isize, f i32, m i32, e *void)
+i32 as g_file_set_contents_full
+
+fn taskDirectory() String {
+    // SAFETY: GLib owns the configuration directory for the process.
+    unsafe { return nativeText(configDirectory()) + "/sinty-agent" }
+}
+
+fn readWorkFile(path String, fallback String) String {
+    match fs.ReadTextSync(path, 18446744073709551615) {
+        Ok(contents): contents
+        Err(_): text.Copy(fallback)
+    }
+}
+
+fn writeWorkFile(path String, document String) bool {
+    const length = isize.From(text.ByteLen(document)) else { return false }
+    // SAFETY: both allocated buffers are borrowed until the write returns.
+    unsafe {
+        const name = daemonCString(path)
+        const data = daemonCString(document)
+        var saved = false
+        if !isNull(name) && !isNull(data) {
+            saved = setFile(name, data, length, 1, 384,
+                null<*void>()) != 0
+        }
+        nativeFree(name)
+        nativeFree(data)
+        return saved
+    }
+}
+
+fn workArgument(args gojson.Decoder, field String) Result<String, String> {
+    const value = agent.Member(args, args.Root(), field) else {
+        return .Err("missing " + field)
+    }
+    match args.Kind(value) {
+        Text: .Ok(args.Unquote(value))
+        _: .Ok(agent.RawOf(args, value))
+    }
+}
+
+fn workList(additions texts.List) String {
+    var out = text.NewBuilder()
+    putIntent(&out, "[")
+    var index = 0
+    while index < additions.Len() {
+        if index != 0 { putIntent(&out, ",") }
+        putIntent(&out, additions.At(index))
+        index += 1
+    }
+    putIntent(&out, "]")
+    const result = out.Finish() else { return "[]" }
+    result
+}
+
+fn writeWorkList(path String, items texts.List) bool {
+    const compact = workList(items)
+    writeWorkFile(path, indentWorkList(compact))
+}
+
+fn indentWorkList(value String) String {
+    var out = text.NewBuilder()
+    var depth u64 = 0
+    var start u64 = 0
+    var at u64 = 0
+    const size = text.ByteLen(value)
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 34 {
+            at = afterWorkString(value, at + 1, size)
+            continue
+        }
+        if workClose(code) { depth -= 1 }
+        if workOpen(code) { depth += 1 }
+        const cut = match indentBreak(value, at, code) {
+            Some(found): found
+            None: {
+                at += 1
+                continue
+            }
+        }
+        putIntent(&out, texts.Slice(value, start, cut))
+        if code == 58 {
+            putIntent(&out, " ")
+        } else {
+            workIndent(&out, depth)
+        }
+        start = cut
+        at += 1
+    }
+    putIntent(&out, texts.Slice(value, start, size))
+    const result = out.Finish() else { return text.Copy(value) }
+    result
+}
+
+fn workOpen(code u64) bool {
+    code == 123 || code == 91
+}
+
+fn workClose(code u64) bool {
+    code == 125 || code == 93
+}
+
+fn indentBreak(value String, at u64, code u64) Option<u64> {
+    if code == 44 || code == 58 return .Some(at + 1)
+    if workOpen(code) && !workClose(texts.ByteAt(value, at + 1)) {
+        return .Some(at + 1)
+    }
+    if workClose(code) && !workOpen(texts.ByteAt(value, at - 1)) {
+        return .Some(at)
+    }
+    .None
+}
+
+fn afterWorkString(value String, start u64, size u64) u64 {
+    var at = start
+    while at < size {
+        const code = texts.ByteAt(value, at)
+        if code == 34 return at + 1
+        at += 2 if code == 92 else 1
+    }
+    size
+}
+
+fn workIndent(&out text.Builder, depth u64) void {
+    putIntent(&out, "\n")
+    var spaces u64 = 0
+    while spaces < depth {
+        putIntent(&out, "  ")
+        spaces += 1
+    }
+}
+
+fn readRootText(root linux.Root, name String) Result<String, String> {
+    const status = root.Status(name) else { return .Err("missing file") }
+    if !status.IsRegular() return .Err("not a file")
+    const fd = root.Open(name, linux.NoFollowFlag() | 2048, 0) else {
+        return .Err("missing file")
+    }
+    const contents = fs.ReadTextSync("/proc/self/fd/" + format.I32(fd),
+        18446744073709551615)
+    linux.CloseDescriptor(fd)
+    match contents {
+        Ok(raw): .Ok(raw)
+        Err(_): .Err("cannot read file")
+    }
+}

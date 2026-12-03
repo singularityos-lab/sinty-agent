@@ -1,0 +1,272 @@
+package main
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+extern c fn daemonPID() i32 as getpid
+extern c fn findExecutable(name *const u8) *u8 as g_find_program_in_path
+
+struct backgroundChild {
+    pid i32
+    stdout backgroundStream
+    stderr backgroundStream
+    started i64
+    stopReason backgroundStop
+    signalled i64
+}
+
+struct backgroundStream {
+    fd i32
+    buffer own bytes.Builder
+    kept u64
+}
+
+enum backgroundStop {
+    Running
+    User
+    Timeout
+}
+
+struct backgroundExit {
+    ok bool
+    counts bool
+    output String
+}
+
+fn startBackgroundChild(arguments String, token String)
+Result<backgroundChild, String> {
+    const path = backgroundExecutable()
+    if path == "" return .Err("the agent could not start")
+    var program = linux.NewProgram(path, arguments)
+    program.Environment = backgroundEnvironment(token)
+    program.NewSession = true
+    startBackgroundStreams(&program)
+}
+
+fn backgroundExecutable() String {
+    // SAFETY: g_find_program_in_path owns its returned string.
+    unsafe {
+        const path = findExecutable(cString("sinty"))
+        const name = nativeText(path)
+        nativeFree(path)
+        return name
+    }
+}
+
+fn backgroundEnvironment(token String) String {
+    const raw = linux.Environment()
+    const size = text.ByteLen(raw)
+    const prefix = "SINTY_AGENT_TOKEN="
+    const parent = "SINTY_AGENT_BACKGROUND_PARENT="
+    var index u64 = 0
+    var out = text.NewBuilder()
+    while index < size {
+        const tail = texts.Slice(raw, index, size)
+        const end = match text.Find(tail, "\0") {
+            Some(offset): index + offset
+            None: size
+        }
+        const entry = texts.Slice(raw, index, end)
+        if !text.StartsWith(entry, prefix) && !text.StartsWith(entry, parent) {
+            putIntent(&out, entry + "\0")
+        }
+        index = end + 1
+    }
+    if token != "" { putIntent(&out, prefix + token + "\0") }
+    putIntent(&out, parent + format.I32(daemonPID()) + "\0")
+    const environment = out.Finish() else { return "" }
+    environment
+}
+
+fn startBackgroundStreams(&program linux.Program)
+Result<backgroundChild, String> {
+    const output = linux.Pipe() else {
+        return .Err("the agent could not start")
+    }
+    const errors = linux.Pipe() else {
+        linux.CloseDescriptor(output.Reader)
+        linux.CloseDescriptor(output.Writer)
+        return .Err("the agent could not start")
+    }
+    program.Output = output.Writer
+    program.Error = errors.Writer
+    const started = startBackgroundPipes(program, output.Reader, errors.Reader)
+    linux.CloseDescriptor(output.Writer)
+    linux.CloseDescriptor(errors.Writer)
+    match started {
+        Ok(child): .Ok(child)
+        Err(why): {
+            linux.CloseDescriptor(output.Reader)
+            linux.CloseDescriptor(errors.Reader)
+            return .Err(why)
+        }
+    }
+}
+
+fn startBackgroundPipes(program linux.Program, output i32, errors i32)
+Result<backgroundChild, String> {
+    const stdout = newBackgroundStream(output) else why { return .Err(why) }
+    const stderr = newBackgroundStream(errors) else why { return .Err(why) }
+    const pid = linux.Start(program) else {
+        return .Err("the agent could not start")
+    }
+    .Ok(backgroundChild {
+        pid = pid stdout = stdout stderr = stderr started = controlClock()
+        stopReason = .Running signalled = 0
+    })
+}
+
+fn newBackgroundStream(fd i32) Result<backgroundStream, String> {
+    linux.DoNotWait(fd) else { return .Err("the agent could not start") }
+    const buffer = bytes.NewBuilder(4096) else {
+        return .Err("the agent could not start")
+    }
+    .Ok(backgroundStream { fd = fd buffer = buffer kept = 0 })
+}
+
+fn stopBackgroundChild(
+    &child backgroundChild,
+    userStop bool,
+    now i64,
+    limitSeconds i64
+) void {
+    const running = match child.stopReason {
+        Running: true
+        _: false
+    }
+    if running {
+        if !userStop && (now - child.started) / 1000000 < limitSeconds {
+            return
+        }
+        child.stopReason = .User if userStop else .Timeout
+        child.signalled = now
+        signalBackgroundChild(child.pid, 15)
+        return
+    }
+    if now - child.signalled >= 10000000 {
+        signalBackgroundChild(child.pid, 9)
+    }
+}
+
+fn readBackgroundStream(&stream backgroundStream) void {
+    if stream.fd < 0 return
+    var reads = 0
+    while reads < 8 {
+        match linux.ReadSome(stream.fd, 8192) {
+            Ok(part): {
+                const size = part.Len() else { return }
+                if size == 0 {
+                    finishBackgroundStream(&stream)
+                    return
+                }
+                keepBackgroundChunk(&stream, part, size)
+            }
+            Err(why): {
+                if !linux.NothingYet(why) { finishBackgroundStream(&stream) }
+                return
+            }
+        }
+        reads += 1
+    }
+}
+
+fn keepBackgroundChunk(
+    &stream backgroundStream,
+    part bytes.Bytes,
+    size u64
+) void {
+    const room u64 = 4096 - stream.kept
+    if room == 0 return
+    var start u64 = 0
+    if stream.kept == 0 { start = skipBackgroundSpace(part, size) }
+    const count = size - start
+    const keep = room if room < count else count
+    if keep == 0 return
+    const prefix = part.Slice(start, start + keep) else { return }
+    stream.buffer.Write(prefix) else { return }
+    stream.kept += keep
+}
+
+fn skipBackgroundSpace(part bytes.Bytes, size u64) u64 {
+    var at u64 = 0
+    while at < size {
+        const code = part.At(at) else { break }
+        if code != 32 && code != 13 && code != 10 { break }
+        at += 1
+    }
+    at
+}
+
+fn finishBackgroundStream(&stream backgroundStream) void {
+    if stream.fd >= 0 { linux.CloseDescriptor(stream.fd) }
+    stream.fd = -1
+}
+
+fn childExit(&child backgroundChild, limit i64) Option<backgroundExit> {
+    readBackgroundStream(&child.stdout)
+    readBackgroundStream(&child.stderr)
+    if child.stdout.fd >= 0 || child.stderr.fd >= 0 return .None
+    const ended = linux.Collect(child.pid) else {
+        return .Some(backgroundExit {
+            ok = false counts = true output = "the agent could not finish"
+        })
+    }
+    if !ended.Any() return .None
+    .Some(describeBackgroundExit(&child, ended.Clean(), limit))
+}
+
+fn describeBackgroundExit(&child backgroundChild, clean bool, limit i64)
+backgroundExit {
+    match child.stopReason {
+        User: backgroundExit {
+            ok = false counts = false output = "the user stopped this turn"
+        }
+        Timeout: backgroundExit {
+            ok = false counts = true output = backgroundTimeout(limit)
+        }
+        Running: backgroundExit {
+            ok = clean counts = true output = backgroundOutput(&child, clean)
+        }
+    }
+}
+
+fn backgroundOutput(&child backgroundChild, clean bool) String {
+    if !clean && child.stderr.kept > 0 {
+        return backgroundOutputText(&child.stderr)
+    }
+    backgroundOutputText(&child.stdout)
+}
+
+fn backgroundOutputText(&stream backgroundStream) String {
+    const captured = stream.buffer.Finish() else { return "" }
+    var end = stream.kept
+    while end != 0 {
+        const tail = captured.At(end - 1) else { break }
+        if tail != 32 && tail != 13 && tail != 10 { break }
+        end -= 1
+    }
+    const trimmed = captured.Slice(0, end) else { return "" }
+    const output = trimmed.Text() else { return "" }
+    output
+}
+
+fn closeBackgroundChild(&child backgroundChild) void {
+    signalBackgroundChild(child.pid, 9)
+    finishBackgroundStream(&child.stdout)
+    finishBackgroundStream(&child.stderr)
+    // The child may already have exited when shutdown began.
+    discard linux.WaitFor(child.pid)
+}
+
+fn signalBackgroundChild(pid i32, signal i32) void {
+    // The child can exit before the signal reaches its group.
+    discard linux.Signal(0 - pid, signal)
+}
+
+fn backgroundTimeout(limit i64) String {
+    "the turn ran for more than " + format.I64(limit / 60) +
+        " minutes and was stopped"
+}

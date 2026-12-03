@@ -1,0 +1,50 @@
+package main
+
+import std.text
+
+
+test "a clipboard result reaches neither the model nor the card" {
+    const source = "{\"copied\":\"password\",\"private\":{\"clipboard\":{" +
+        "\"text\":\"fixture\",\"sensitive\":true,\"clear_after\":30}}}"
+    const clipboardResult { rest copy } = takeClipboard(source)
+    match copy {
+        Some(clip): {
+            expect(clip.content == "fixture")
+            expect(clip.sensitive)
+            expect(clip.clearAfter == 30)
+        }
+        None: panic("missing clipboard")
+    }
+    expect(!text.Contains(rest, "fixture"))
+    expect(!text.Contains(withoutPrivate(source), "fixture"))
+    expect(withoutPrivate(source) == "{\"copied\":\"password\"}")
+}
+
+test "private card fields remain after clipboard has been removed" {
+    const source = "{\"private\":{\"card\":42,\"clipboard\":{\"text\":\"s\"}}}"
+    const result = takeClipboard(source)
+    expect(result.rest == "{\"private\":{\"card\":42}}")
+    expect(withoutPrivate(result.rest) == "{}")
+}
+
+test "private stripping does not rewrite other types or malformed output" {
+    expect(withoutPrivate("[1,2]") == "[1,2]")
+    expect(withoutPrivate("not json") == "not json")
+    const clipboardResult { rest copy } = takeClipboard("{\"a\":1}")
+    expect(rest == "{\"a\":1}")
+    match copy {
+        None: {}
+        _: panic("clipboard provided")
+    }
+}
+
+test "invalid clipboard data is still removed from the card" {
+    const source = "{\"private\":{\"clipboard\":{" +
+        "\"text\":true,\"value\":\"x\"}}}"
+    const clipboardResult { rest copy } = takeClipboard(source)
+    expect(rest == "{\"private\":{}}")
+    match copy {
+        None: {}
+        _: panic("invalid clipboard provided")
+    }
+}

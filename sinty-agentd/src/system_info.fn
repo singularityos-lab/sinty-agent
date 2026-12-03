@@ -1,0 +1,284 @@
+package main
+
+import linux
+import reals
+import sinty.agent
+import std.format
+import std.parse
+import std.text
+import texts
+
+extern c fn systemName(value *void) i32 as uname
+extern c fn settingString(settings *void, key *const u8) *u8
+as g_settings_get_string
+
+extern c fn volumeStats(path *const u8, &stats VolumeStats) i32 as statvfs
+
+// LP64 statvfs storage with the capacity fields first.
+struct VolumeStats {
+    // Preferred block size.
+    BlockSize u64
+    // Unit for the block counts.
+    FragmentSize u64
+    // Blocks in the filesystem.
+    Blocks u64
+    // Blocks free, including privileged reservations.
+    Free u64
+    // Blocks available to the invoking user.
+    Available u64
+    // Total file nodes.
+    Files u64
+    // Unused file nodes.
+    FilesFree u64
+    // File nodes available to the invoking user.
+    FilesAvailable u64
+    // Filesystem identifier.
+    Id u64
+    // Mount flags.
+    Flags u64
+    // Maximum filename length.
+    NameMax u64
+    // Reserved storage.
+    Spare1 u64
+    // Reserved storage.
+    Spare2 u64
+    // Reserved storage.
+    Spare3 u64
+}
+
+struct kernelInfo {
+    release String
+    arch String
+    host String
+}
+
+fn systemInfo(&display waylandDesktop) agent.Outcome {
+    const os = smallSystemFile("/etc/os-release")
+    const kernel = kernelIdentity()
+    const screen = readDisplay(&display, "outputs_list")
+    var screens = ""
+    if !screen.Failed { screens = text.Copy(screen.Text) }
+    var out = text.NewBuilder()
+    putIntent(&out, "{")
+    appendReleaseField(&out, os, "PRETTY_NAME", "system")
+    putIntent(&out, ",")
+    appendReleaseField(&out, os, "VERSION_ID", "version")
+    putIntent(&out, ",")
+    appendReleaseField(&out, os, "BUILD_ID", "build")
+    putIntent(&out, ",")
+    appendReleaseField(&out, os, "VARIANT", "variant")
+    putIntent(&out, ",\"kernel\":" + agent.Quote(kernel.release))
+    putIntent(&out, ",\"arch\":" + agent.Quote(kernel.arch))
+    putIntent(&out, ",\"hostname\":" + agent.Quote(kernel.host))
+    putIntent(&out, ",\"model\":" + agent.Quote(systemModel()))
+    appendSystemResources(&out)
+    putIntent(&out, ",\"form_factor\":" + agent.Quote(systemFormFactor()))
+    putIntent(&out, ",\"disks\":" + workList(systemDisks()))
+    putIntent(&out, ",\"batteries\":" + workList(systemBatteries()))
+    putIntent(&out, ",\"network\":" + workList(systemLinks()))
+    putIntent(&out, ",\"screens\":" + agent.Quote(screens) + "}")
+    finishIndexedJson(&out)
+}
+
+fn smallSystemFile(path String) String {
+    trimGuide(readWorkFile(path, ""), " \t\r\n\0")
+}
+
+fn kernelIdentity() kernelInfo {
+    var current = kernelInfo { release = "" arch = "" host = "" }
+    // SAFETY: Linux utsname has six 65-byte C strings on both targets.
+    unsafe {
+        const name = nativeAllocate(390)
+        if isNull(name) return current
+        if systemName(name) == 0 {
+            current.host = nativeText(name + 65)
+            current.release = nativeText(name + 130)
+            current.arch = nativeText(name + 260)
+        }
+        nativeFree(name)
+    }
+    current
+}
+
+fn systemModel() String {
+    const embedded = smallSystemFile("/sys/firmware/devicetree/base/model")
+    if embedded != "" return embedded
+    const vendor = smallSystemFile("/sys/class/dmi/id/sys_vendor")
+    const product = smallSystemFile("/sys/class/dmi/id/product_name")
+    trimGuide(vendor + " " + product, " ")
+}
+
+fn appendSystemResources(&out text.Builder) void {
+    const cpu = smallSystemFile("/proc/cpuinfo")
+    var name = guideField(cpu, "model name", ":")
+    if name == "" { name = guideField(cpu, "Hardware", ":") }
+    const memory = smallSystemFile("/proc/meminfo")
+    putIntent(&out, ",\"cpu\":" + agent.Quote(name))
+    putIntent(&out, ",\"cores\":" + format.U64(cpuCount(cpu)))
+    putIntent(&out, ",\"memory_gb\":" + memoryGB(memory, "MemTotal"))
+    putIntent(&out, ",\"memory_free_gb\":" + memoryGB(memory, "MemAvailable"))
+    const up = smallSystemFile("/proc/uptime")
+    const seconds = parse.F64(firstSystemWord(up))
+    const hours = match seconds {
+        Ok(value): roundInventory(value / 360.0)
+        Err(_): "0"
+    }
+    putIntent(&out, ",\"uptime_hours\":" + hours)
+}
+
+fn cpuCount(cpu String) u64 {
+    const lines = texts.Split(cpu, 10)
+    var count u64 = 0
+    var index = 0
+    while index < lines.Len() {
+        if text.StartsWith(lines.At(index), "processor") { count += 1 }
+        index += 1
+    }
+    count
+}
+
+fn firstSystemWord(value String) String {
+    match text.Find(value, " ") {
+        Some(end): texts.Slice(value, 0, end)
+        None: text.Copy(value)
+    }
+}
+
+fn memoryGB(memory String, field String) String {
+    const raw = guideField(memory, field, ":")
+    const size = parse.U64(firstSystemWord(raw)) else { return "0" }
+    roundInventory(reals.OfUnsigned(size) / 104857.6)
+}
+
+fn roundInventory(tenths f64) String {
+    reals.Shortest(reals.Rounded(tenths) / 10.0)
+}
+
+fn systemDisks() texts.List {
+    var volumes = texts.NewList()
+    addSystemDisk(&volumes, "/")
+    addSystemDisk(&volumes, clipboardDirectory(false))
+    volumes
+}
+
+fn addSystemDisk(&volumes texts.List, mount String) void {
+    const stats = readVolumeStats(mount) else { return }
+    const unit = reals.OfUnsigned(stats.FragmentSize) / 107374182.4
+    const size = roundInventory(reals.OfUnsigned(stats.Blocks) * unit)
+    const free = roundInventory(reals.OfUnsigned(stats.Available) * unit)
+    volumes.Append("{\"mount\":" + agent.Quote(mount) +
+        ",\"size_gb\":" + size + ",\"free_gb\":" + free + "}")
+}
+
+fn readVolumeStats(mount String) Result<VolumeStats, String> {
+    var stats = VolumeStats {
+        BlockSize = 0 FragmentSize = 0 Blocks = 0 Free = 0 Available = 0
+        Files = 0 FilesFree = 0 FilesAvailable = 0 Id = 0 Flags = 0
+        NameMax = 0 Spare1 = 0 Spare2 = 0 Spare3 = 0
+    }
+    // SAFETY: path and the full LP64 statvfs record are live for the call.
+    unsafe {
+        const path = daemonCString(mount)
+        if isNull(path) return .Err("cannot read volume")
+        const result = volumeStats(path, &stats)
+        nativeFree(path)
+        if result != 0 return .Err("cannot read volume")
+    }
+    .Ok(stats)
+}
+
+fn systemNames(directory String) texts.List {
+    var names = texts.NewList()
+    // SAFETY: the string and directory handle are owned through the reads.
+    unsafe {
+        const path = daemonCString(directory)
+        if isNull(path) return names
+        const stream = openDescriptorDirectory(path, 0, null<*void>())
+        nativeFree(path)
+        if isNull(stream) return names
+        while true {
+            const raw = nextDescriptorName(stream)
+            if isNull(raw) break
+            const name = nativeText(raw)
+            if name != "" { names.Append($name) }
+        }
+        closeDescriptorDirectory(stream)
+    }
+    names
+}
+
+fn systemBatteries() texts.List {
+    const root = "/sys/class/power_supply"
+    const names = systemNames(root)
+    var batteries = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const path = root + "/" + name
+        if smallSystemFile(path + "/type") != "Battery" continue
+        const capacity = smallSystemFile(path + "/capacity")
+        const status = smallSystemFile(path + "/status")
+        batteries.Append("{\"name\":" + agent.Quote(name) +
+            ",\"percent\":" + agent.Quote(capacity) +
+            ",\"status\":" + agent.Quote(status) + "}")
+    }
+    batteries
+}
+
+fn systemLinks() texts.List {
+    const root = "/sys/class/net"
+    const names = systemNames(root)
+    var links = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if name == "lo" continue
+        const path = root + "/" + name
+        const state = smallSystemFile(path + "/operstate")
+        const kind = ifSystemWireless(path + "/wireless")
+        links.Append("{\"name\":" + agent.Quote(name) +
+            ",\"state\":" + agent.Quote(state) +
+            ",\"kind\":" + agent.Quote(kind) + "}")
+    }
+    links
+}
+
+fn ifSystemWireless(path String) String {
+    match linux.Status(path) {
+        Ok(_): "wifi"
+        Err(_): "wired"
+    }
+}
+
+fn systemFormFactor() String {
+    // SAFETY: the schema, settings and returned string are locally owned.
+    unsafe {
+        const schema = settingSchema("dev.sinty.desktop")
+        if isNull(schema) return ""
+        const key = cString("form-factor")
+        if schemaHasKey(schema, key) == 0 {
+            releaseSchema(schema)
+            return ""
+        }
+        const settings = settingsFor(schema, "")
+        releaseSchema(schema)
+        if isNull(settings) return ""
+        const value = settingString(settings, key)
+        const form = nativeText(value)
+        nativeFree(value)
+        releaseFile(settings)
+        return form
+    }
+}
+
+fn appendReleaseField(
+    &out text.Builder,
+    document String,
+    field String,
+    key String
+) void {
+    const value = guideField(document, field, "=")
+    putIntent(&out, agent.Quote(key) + ":" + agent.Quote(value))
+}

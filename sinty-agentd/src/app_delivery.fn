@@ -1,0 +1,65 @@
+package main
+
+import busservice
+import dbus
+import sinty.agent
+import std.text
+
+fn copyIntentText(clip clipboardValue) void {
+    const target = desktopTarget {
+        name = "dev.sinty.desktop"
+        path = "/dev/sinty/Shell/AgentClipboard"
+        interfaceName = "dev.sinty.AgentClipboard1"
+    }
+    const value = clipboardValue {
+        content = text.Copy(clip.content)
+        sensitive = clip.sensitive
+        clearAfter = clip.clearAfter
+    }
+    discard callDesktop(target, "Copy", .Clipboard(value), "", .Done, 5000)
+}
+
+fn sendIntentResult(
+    &bus busservice.Bus,
+    owner String,
+    args String,
+    result String
+) void {
+    if owner == "" return
+    const parsed = agent.ReadDocument(args) else { return }
+    const app = requiredText(parsed, "app") else { return }
+    const intent = requiredText(parsed, "intent") else { return }
+    const object = agentObject()
+    var message = dbus.NewSignal(object.Path, object.Interface, "IntentDone")
+    message.Destination = text.Copy(owner)
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.String(app)
+            body.String(intent)
+            body.String(appJson(parsed))
+            body.String(result)
+            if message.SetArguments("ssss", $body) {
+                // A disconnected bus has nowhere to receive a signal.
+                discard bus.Send($message)
+            }
+        }
+        None: {}
+    }
+}
+
+fn deliverIntent(
+    &bus busservice.Bus,
+    owner String,
+    args String,
+    outcome agent.Outcome
+) agent.Outcome {
+    if outcome.Failed return copyOutcome(outcome)
+    const clipboardResult { rest copy } = takeClipboard(outcome.Text)
+    match copy {
+        Some(clip): { copyIntentText(clip) }
+        None: {}
+    }
+    sendIntentResult(&bus, owner, args, rest)
+    agent.Done(withoutPrivate(outcome.Text))
+}

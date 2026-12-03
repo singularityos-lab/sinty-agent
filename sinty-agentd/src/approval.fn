@@ -1,0 +1,184 @@
+package main
+
+import busservice
+import dbus
+import sinty.agent
+import std.collections
+import std.text
+
+struct toolPermission {
+    fd i32
+    peer u64
+    id String
+    name String
+    args String
+    owner String
+    label String
+    prompt String
+    risk agent.Risk
+}
+
+enum permissionRequest {
+    Guest(own dbus.Message)
+    Tool(toolPermission)
+}
+
+struct approvalQueue {
+    waiting own collections.Queue<permissionRequest>
+    current own collections.Queue<permissionRequest>
+    deadline i64
+    activePeer u64
+}
+
+fn newApprovals() approvalQueue {
+    approvalQueue {
+        waiting = collections.NewQueue<permissionRequest>()
+        current = collections.NewQueue<permissionRequest>()
+        deadline = 0
+        activePeer = 0
+    }
+}
+
+fn approvalTimeout(queue approvalQueue) i64 {
+    if queue.deadline == 0 return -1
+    const left = queue.deadline - controlClock()
+    if left <= 0 return 0
+    (left + 999) / 1000
+}
+
+fn startApproval(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $request permissionRequest
+) bool {
+    var risk agent.Risk = .Irreversible
+    var prompt = "a program that wants to open the dsh bridge: " +
+        "open_guest_bridge"
+    match request {
+        Tool(tool): {
+            if !approvalPeerPresent(&peers, tool) return false
+            queue.activePeer = tool.peer
+            risk = tool.risk
+            prompt = text.Copy(tool.prompt)
+            queue.current.Enqueue(.Tool($tool))
+        }
+        Guest(call): { queue.current.Enqueue(.Guest($call)) }
+    }
+    const id = beginPermission(&state.control, risk)
+    queue.deadline = controlClock() + 120000000
+    confirmationSignal(&bus, id, prompt)
+    true
+}
+
+fn approvalReady(state controlService, queue approvalQueue) bool {
+    if state.control.stopped || controlClock() >= queue.deadline {
+        return true
+    }
+    match state.control.answer {
+        Waiting: false
+        _: true
+    }
+}
+
+fn serviceApprovals(
+    &bus busservice.Bus,
+    &state controlService,
+    &bridge guestBridge,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue
+) void {
+    while true {
+        if queue.current.IsEmpty() {
+            match queue.waiting.Dequeue() {
+                Some(request): {
+                    if !startApproval(&bus, &state, &peers, &queue,
+                        $request) { continue }
+                }
+                None: { return }
+            }
+        }
+        if !approvalReady(state, queue) return
+        const id = state.control.waiting
+        const answer = closePermission(&state.control)
+        queue.deadline = 0
+        queue.activePeer = 0
+        confirmationSignal(&bus, id, "")
+        match queue.current.Dequeue() {
+            Some(request): {
+                finishApproval(&bus, &state, &bridge, &peers, &queue,
+                    $request, answer)
+            }
+            None: { return }
+        }
+    }
+}
+
+fn approvalPeerPresent(
+    &peers collections.Queue<daemonPeer>,
+    tool toolPermission
+) bool {
+    match takePeer(&peers, descriptorToken(tool.fd)) {
+        Some(peer): {
+            const present = peer.header.serial == tool.peer
+            peers.Enqueue($peer)
+            return present
+        }
+        None: false
+    }
+}
+
+fn cancelPeerApproval(&queue approvalQueue, serial u64) void {
+    if serial == queue.activePeer { queue.deadline = 0 }
+}
+
+fn finishApproval(
+    &bus busservice.Bus,
+    &state controlService,
+    &bridge guestBridge,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $request permissionRequest,
+    answer permission
+) void {
+    match request {
+        Tool(tool): {
+            finishToolPermission(&bus, &state, &peers, &queue, tool, answer)
+        }
+        Guest(call): { answerGuestRequest(&bus, &bridge, call, answer) }
+    }
+}
+
+fn confirmationSignal(&bus busservice.Bus, id u32, prompt String) void {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.Uint32(id)
+            if prompt != "" {
+                body.String(prompt)
+                sendActionSignal(&bus, "ConfirmRequested", "us", $body)
+            } else {
+                sendActionSignal(&bus, "ConfirmClosed", "u", $body)
+            }
+        }
+        None: {}
+    }
+}
+
+fn toolPrompt(who String, name String, args String) String {
+    const title = who + ": " + name
+    const decoder = agent.ReadDocument(args) else { return title }
+    const root = decoder.Root()
+    if !agent.IsObject(decoder, root) return title
+    var fields = decoder.Members(root)
+    var prompt = title
+    while fields.Next(decoder) {
+        const rendered = match agent.TextOf(decoder, fields.Value) {
+            Ok(value): value
+            Err(_): agent.RawOf(decoder, fields.Value)
+        }
+        prompt += "\n" + fields.Key + ": " + rendered
+    }
+    prompt
+}

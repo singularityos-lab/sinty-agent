@@ -1,0 +1,366 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import texts
+import wayland
+
+struct keyboardRune {
+    code u64
+    width u64
+}
+
+struct keyboardPlan {
+    symbols texts.List
+    sequence own collections.Queue<u32>
+    modifiers u32
+}
+
+enum keyboardInput {
+    Typed(String)
+    Keys(String)
+}
+
+fn keyboardLead(first u64) keyboardRune {
+    if first < 128 return keyboardRune { code = first width = 1 }
+    if first >= 194 && first <= 223 {
+        return keyboardRune { code = first - 192 width = 2 }
+    }
+    if first >= 224 && first <= 239 {
+        return keyboardRune { code = first - 224 width = 3 }
+    }
+    if first >= 240 && first <= 244 {
+        return keyboardRune { code = first - 240 width = 4 }
+    }
+    keyboardRune { code = 0 width = 0 }
+}
+
+fn readKeyboardRune(source String, offset u64, size u64)
+Result<keyboardRune, String> {
+    var rune = keyboardLead(texts.ByteAt(source, offset))
+    if rune.width == 0 || rune.width > size - offset {
+        return .Err("text is not valid UTF-8")
+    }
+    var index u64 = 1
+    while index < rune.width {
+        const part = texts.ByteAt(source, offset + index)
+        if part < 128 || part > 191 return .Err("text is not valid UTF-8")
+        rune.code = rune.code * 64 + part - 128
+        index += 1
+    }
+    if !validKeyboardRune(rune) return .Err("text is not valid UTF-8")
+    .Ok(rune)
+}
+
+fn validKeyboardRune(rune keyboardRune) bool {
+    if rune.width == 3 && rune.code < 2048 return false
+    if rune.width == 4 && rune.code < 65536 return false
+    rune.code <= 1114111 && (rune.code < 55296 || rune.code > 57343)
+}
+
+fn keysym(code u64) String {
+    if code == 10 return "Return"
+    if code == 9 return "Tab"
+    var value = code
+    var digits = ""
+    var length = 0
+    while value != 0 || length < 4 {
+        const digit = value % 16
+        digits = texts.Slice("0123456789ABCDEF", digit, digit + 1) + digits
+        value /= 16
+        length += 1
+    }
+    "U" + digits
+}
+
+fn newKeyboardPlan() keyboardPlan {
+    keyboardPlan {
+        symbols = texts.NewList()
+        sequence = collections.NewQueue<u32>()
+        modifiers = 0
+    }
+}
+
+fn addKeyboardKey(&plan keyboardPlan, symbol String, reuse bool) void {
+    var index = -1
+    if reuse { index = plan.symbols.Find(symbol) }
+    if index < 0 {
+        index = plan.symbols.Len()
+        plan.symbols.Append(text.Copy(symbol))
+    }
+    const key = u32.From(index + 1) else { return }
+    plan.sequence.Enqueue(key)
+}
+
+fn typePlan(source String) Result<keyboardPlan, String> {
+    var plan = newKeyboardPlan()
+    var offset u64 = 0
+    const size = text.ByteLen(source)
+    while offset < size {
+        const rune = readKeyboardRune(source, offset, size) else why {
+            return .Err(why)
+        }
+        addKeyboardKey(&plan, keysym(rune.code), true)
+        offset += rune.width
+    }
+    .Ok(plan)
+}
+
+fn keyboardModifier(name String) u32 {
+    if name == "shift" return 1
+    if name == "ctrl" || name == "control" return 4
+    if name == "alt" return 8
+    if name == "super" || name == "meta" return 64
+    0
+}
+
+struct keyName {
+    input String
+    symbol String
+}
+
+fn namedKey(name String) Result<String, String> {
+    const names = [
+        keyName { input = "enter" symbol = "Return" },
+        keyName { input = "return" symbol = "Return" },
+        keyName { input = "tab" symbol = "Tab" },
+        keyName { input = "esc" symbol = "Escape" },
+        keyName { input = "escape" symbol = "Escape" },
+        keyName { input = "space" symbol = "space" },
+        keyName { input = "backspace" symbol = "BackSpace" },
+        keyName { input = "delete" symbol = "Delete" },
+        keyName { input = "home" symbol = "Home" },
+        keyName { input = "end" symbol = "End" },
+        keyName { input = "up" symbol = "Up" },
+        keyName { input = "down" symbol = "Down" },
+        keyName { input = "left" symbol = "Left" },
+        keyName { input = "right" symbol = "Right" },
+        keyName { input = "pageup" symbol = "Prior" },
+        keyName { input = "pagedown" symbol = "Next" },
+        keyName { input = "insert" symbol = "Insert" }
+    ]
+    for key in names {
+        if key.input == name return .Ok(text.Copy(key.symbol))
+    }
+    literalKeyboardKey(name)
+}
+
+fn isFunctionKey(name String, size u64) bool {
+    if size < 2 || texts.ByteAt(name, 0) != 102 return false
+    var index u64 = 1
+    while index < size {
+        const code = texts.ByteAt(name, index)
+        if code < 48 || code > 57 return false
+        index += 1
+    }
+    true
+}
+
+fn literalKeyboardKey(name String) Result<String, String> {
+    const size = text.ByteLen(name)
+    if size == 0 return .Err("bad key")
+    if isFunctionKey(name, size) return .Ok("F" + texts.Slice(name, 1, size))
+    const rune = readKeyboardRune(name, 0, size) else {
+        return .Err("bad key")
+    }
+    if rune.width != size return .Err("unknown key name")
+    .Ok(keysym(rune.code))
+}
+
+fn shortcutPlan(source String) Result<keyboardPlan, String> {
+    const names = texts.Split(source, 43)
+    var plan = newKeyboardPlan()
+    var index = 0
+    while index < names.Len() {
+        const name = texts.Lower(names.At(index))
+        const modifier = keyboardModifier(name)
+        if modifier != 0 {
+            plan.modifiers = plan.modifiers | modifier
+        } else {
+            const symbol = namedKey(name) else why { return .Err(why) }
+            addKeyboardKey(&plan, symbol, false)
+        }
+        index += 1
+    }
+    if plan.sequence.IsEmpty() return .Err("no key to press")
+    .Ok(plan)
+}
+
+fn keyboardMap(symbols texts.List) Result<String, String> {
+    var out = text.NewBuilder()
+    const maximum = format.I32(symbols.Len() + 9)
+    putIntent(&out, "xkb_keymap {\nxkb_keycodes \"s\" {\nminimum = 8;\n")
+    putIntent(&out, "maximum = " + maximum + ";\n")
+    var index = 0
+    while index < symbols.Len() {
+        putIntent(&out, "<K" + format.I32(index) + "> = " +
+            format.I32(index + 9) + ";\n")
+        index += 1
+    }
+    putIntent(&out, "};\nxkb_types \"s\" { include \"complete\" };\n")
+    putIntent(&out, "xkb_compatibility \"s\" { include \"complete\" };\n")
+    putIntent(&out, "xkb_symbols \"s\" {\n")
+    index = 0
+    while index < symbols.Len() {
+        putIntent(&out, "key <K" + format.I32(index) + "> { [ " +
+            symbols.At(index) + " ] };\n")
+        index += 1
+    }
+    putIntent(&out, "};\n};\n\0")
+    const map = out.Finish() else { return .Err("out of memory") }
+    .Ok(map)
+}
+
+fn writeKeyboardFile(fd i32, map String) bool {
+    const mapped = linux.Map(fd, 0, text.ByteLen(map), .ReadWrite) else {
+        return false
+    }
+    match mapped.Write(0, bytes.FromText(map)) {
+        Ok: true
+        Err(_): false
+    }
+}
+
+fn sendKeyboardMap(&link displayLink, keyboardObject u32, map String) bool {
+    const size = text.ByteLen(map)
+    const length = u32.From(size) else { return false }
+    const fd = linux.MemoryFile("sinty-agent", size) else { return false }
+    const written = writeKeyboardFile(fd, map)
+    if written {
+        var request = wayland.NewRequest(keyboardObject, 0)
+        request.U32(1)
+        request.Pass(fd)
+        request.U32(length)
+        displaySend(&link, &request)
+    }
+    linux.CloseDescriptor(fd)
+    written && !link.failed
+}
+
+fn setKeyboardModifiers(&link displayLink, object u32, modifiers u32) void {
+    var request = wayland.NewRequest(object, 2)
+    request.U32(modifiers)
+    request.U32(0)
+    request.U32(0)
+    request.U32(0)
+    displaySend(&link, &request)
+}
+
+fn sendKeyboardKey(&link displayLink, object u32, key u32, state u32) void {
+    var request = wayland.NewRequest(object, 1)
+    request.U32(inputTime())
+    request.U32(key)
+    request.U32(state)
+    displaySend(&link, &request)
+}
+
+fn sendKeyboardSequence(
+    &link displayLink,
+    object u32,
+    &plan keyboardPlan
+) bool {
+    if !settleInput(&link) return false
+    if plan.modifiers != 0 {
+        setKeyboardModifiers(&link, object, plan.modifiers)
+    }
+    while !plan.sequence.IsEmpty() && !link.failed {
+        match plan.sequence.Dequeue() {
+            Some(key): {
+                sendKeyboardKey(&link, object, key, 1)
+                sendKeyboardKey(&link, object, key, 0)
+                linux.Pause(10)
+            }
+            None: { break }
+        }
+    }
+    if plan.modifiers != 0 { setKeyboardModifiers(&link, object, 0) }
+    settleInput(&link)
+}
+
+fn playKeyboard(&link displayLink, &plan keyboardPlan) Result<void, String> {
+    if plan.sequence.IsEmpty() return .Ok()
+    const map = keyboardMap(plan.symbols) else why { return .Err(why) }
+    const object = link.connection.NewId()
+    var create = wayland.NewRequest(link.keyboardManager, 0)
+    create.U32(link.seat)
+    create.U32(object)
+    displaySend(&link, &create)
+    if !sendKeyboardMap(&link, object, map) {
+        displayCall(&link, object, 3, 0)
+        return .Err("cannot prepare the keyboard")
+    }
+    const sent = sendKeyboardSequence(&link, object, &plan)
+    displayCall(&link, object, 3, 0)
+    if !sent return .Err("the compositor cannot be reached")
+    .Ok()
+}
+
+fn focusKeyboardWindow(&link displayLink, args gojson.Decoder)
+Result<void, String> {
+    const id = windowNumber(args, "window") else { return .Ok() }
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    const object = windowObject(&link.windows, id)
+    if object == 0 return .Err("no such window")
+    discard simpleWindowAction(&link, object, "focus")
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    .Ok()
+}
+
+fn requestedKeyboard(args gojson.Decoder) Result<keyboardInput, String> {
+    const typed = argumentText(args, "text")
+    const keys = argumentText(args, "keys")
+    match typed {
+        Some(value): {
+            match keys {
+                Some(_): { return .Err("give either text or keys") }
+                None: { return .Ok(.Typed(value)) }
+            }
+        }
+        None: {}
+    }
+    match keys {
+        Some(value): .Ok(.Keys(value))
+        None: .Err("give either text or keys")
+    }
+}
+
+fn runKeyboard(
+    &link displayLink,
+    input keyboardInput,
+    args gojson.Decoder
+) Result<void, String> {
+    checkInputConsent(&link) else why { return .Err(why) }
+    if link.keyboardManager == 0 {
+        return .Err("the compositor does not allow this")
+    }
+    focusKeyboardWindow(&link, args) else why { return .Err(why) }
+    const made = match input {
+        Typed(source): typePlan(source)
+        Keys(keys): shortcutPlan(keys)
+    }
+    const prepared = made else why { return .Err(why) }
+    var plan = prepared
+    playKeyboard(&link, &plan)
+}
+
+fn applyDisplayKeyboard(&display waylandDesktop, args gojson.Decoder)
+agent.Outcome {
+    const input = requestedKeyboard(args) else why {
+        return agent.Failure(why)
+    }
+    const connected = displayConnection(&display) else why {
+        return agent.Failure(why)
+    }
+    var link = connected
+    const result = runKeyboard(&link, input, args)
+    display.link = .Some(link)
+    match result {
+        Ok: agent.Done("done")
+        Err(why): agent.Failure(why)
+    }
+}

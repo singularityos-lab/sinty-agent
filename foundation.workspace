@@ -1,0 +1,7 @@
+format foundation.workspace/v1
+member core core library
+member relay relay library
+member sinty sinty
+member sinty-agent sinty-agent
+member sinty-agent-bridge sinty-agent-bridge
+member sinty-agentd sinty-agentd

@@ -1,0 +1,5 @@
+format foundation.lock/v1
+root sinty.agentbridge 1.0.0
+target linux
+package sinty.relay 1.0.0 sha256:7c3d77709f761a72dc15a85a9aa53c49a63c420fb708944247d3d33dbbba6c21 path ../relay
+edge sinty.agentbridge sinty.relay

@@ -1,0 +1,316 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+struct providerConfig {
+    provider String
+    model String
+    endpoint String
+    tools bool
+}
+
+struct chatState {
+    url String
+    model String
+    key String
+    ollama bool
+    tools String
+    messages String
+}
+
+enum chatReply {
+    Answer(String)
+    Calls(String)
+}
+
+fn unreadableAnswer() String {
+    "the provider sent an answer this version cannot read"
+}
+
+fn providerMessage(role String, content String) String {
+    "{\"role\":" + agent.Quote(role) + ",\"content\":" +
+        agent.Quote(content) + "}"
+}
+
+fn localChat(config providerConfig, question String) Result<String, String> {
+    var endpoint = text.Copy(config.endpoint)
+    if endpoint == "" { endpoint = "http://127.0.0.1:11435/v1" }
+    const url = trimEndSlash(endpoint) + "/chat/completions"
+    runJSONChat(config, question, url, "", false)
+}
+
+fn ollamaChat(config providerConfig, question String) Result<String, String> {
+    const key = lookupProviderKey("ollama") else problem {
+        return .Err(problem)
+    }
+    if config.model == "" {
+        return .Err("no model chosen: pass --model " +
+            "or set it in the configuration")
+    }
+    var endpoint = text.Copy(config.endpoint)
+    if endpoint == "" { endpoint = "https://ollama.com" }
+    runJSONChat(config, question, endpoint + "/api/chat", key, true)
+}
+
+fn runJSONChat(
+    config providerConfig,
+    question String,
+    url String,
+    key String,
+    ollama bool
+) Result<String, String> {
+    const messages = providerMessage("system", systemPrompt()) + "," +
+        providerMessage("user", question)
+    var state = chatState {
+        url = text.Copy(url)
+        model = text.Copy(config.model)
+        key = text.Copy(key)
+        ollama = ollama
+        tools = ""
+        messages = messages
+    }
+    if !config.tools return plainChat(&state)
+    const opened = openMcp() else problem { return .Err(problem) }
+    var client = opened
+    const reply = chatWithTools(&state, &client)
+    closeMcp(client)
+    reply
+}
+
+fn toolDefinitions(
+    catalog String,
+    anthropic bool
+) Result<String, String> {
+    const decoder = agent.ReadDocument(catalog) else {
+        return .Err(daemonError())
+    }
+    const list = agent.Member(decoder, decoder.Root(), "tools") else {
+        return .Err(daemonError())
+    }
+    if !agent.IsList(decoder, list) return .Err(daemonError())
+    var items = decoder.Items(list)
+    var out = text.NewBuilder()
+    var first = true
+    while items.Next(decoder) {
+        const written = providerTool(decoder, items.Value, anthropic)
+        const entry = written else { continue }
+        if !first { appendText(&out, ",") }
+        first = false
+        appendText(&out, entry)
+    }
+    const tools = out.Finish() else { return .Err("out of memory") }
+    .Ok(tools)
+}
+
+fn providerTool(
+    decoder gojson.Decoder,
+    tool gojson.Value,
+    anthropic bool
+) Result<String, String> {
+    const name = agent.Member(decoder, tool, "name") else problem {
+        return .Err(problem)
+    }
+    const schema = agent.Member(decoder, tool, "inputSchema") else problem {
+        return .Err(problem)
+    }
+    const description = match agent.Member(decoder, tool, "description") {
+        Ok(value): agent.RawOf(decoder, value)
+        Err(_): "\"\""
+    }
+    const fields = "{\"name\":" + agent.RawOf(decoder, name) +
+        ",\"description\":" + description
+    const input = agent.RawOf(decoder, schema)
+    if anthropic return .Ok(fields + ",\"input_schema\":" + input + "}")
+    .Ok("{\"type\":\"function\",\"function\":" +
+        fields + ",\"parameters\":" + input + "}}")
+}
+
+fn chatWithTools(
+    &state chatState,
+    &client modelMcp
+) Result<String, String> {
+    const catalog = mcpCall(&client, "tools/list", "{}") else problem {
+        return .Err(problem)
+    }
+    const tools = toolDefinitions(catalog, false) else problem {
+        return .Err(problem)
+    }
+    state.tools = tools
+    var round = 1
+    while round <= 250 {
+        const wire = sendChat(&state, round == 250) else problem {
+            return .Err(problem)
+        }
+        match wire {
+            Answer(reply): { return .Ok(reply) }
+            Calls(message): {
+                const result = callChatTools(&client, message, state.ollama)
+                const results = result else problem {
+                    return .Err(problem)
+                }
+                state.messages += "," + message + results
+            }
+        }
+        round += 1
+    }
+    .Err("stopped after too many steps")
+}
+
+fn plainChat(&state chatState) Result<String, String> {
+    const response = sendChat(&state, false) else problem {
+        return .Err(problem)
+    }
+    match response {
+        Answer(answer): .Ok(answer)
+        Calls(_): .Err(unreadableAnswer())
+    }
+}
+
+fn sendChat(
+    &state chatState,
+    last bool
+) Result<chatReply, String> {
+    if last {
+        state.messages += "," + providerMessage("user", wrapUpPrompt())
+    }
+    var model = ""
+    if state.model != "" {
+        model = "\"model\":" + agent.Quote(state.model) + ","
+    }
+    var tools = ""
+    if state.tools != "" && !(state.ollama && last) {
+        tools = ",\"tools\":[" + state.tools + "]"
+        if last { tools += ",\"tool_choice\":\"none\"" }
+    }
+    const request = "{" + model + "\"stream\":false" + tools +
+        ",\"messages\":[" + state.messages + "]}"
+    const response = postChat(state, request)
+    const decoder = response else problem {
+        return .Err(problem)
+    }
+    parseChat(decoder, state.ollama)
+}
+
+fn postChat(
+    state chatState,
+    request String
+) Result<own gojson.Decoder, String> {
+    if state.key == "" {
+        const headers [0]httpHeader = []
+        return providerPost(state.url, request, headers)
+    }
+    const headers = [httpHeader {
+        name = "Authorization"
+        value = "Bearer " + state.key
+    }]
+    providerPost(state.url, request, headers)
+}
+
+fn chatMessage(
+    decoder gojson.Decoder,
+    ollama bool
+) Result<gojson.Value, String> {
+    const root = decoder.Root()
+    if ollama return agent.Member(decoder, root, "message")
+    const list = agent.Member(decoder, root, "choices") else problem {
+        return .Err(problem)
+    }
+    if !agent.IsList(decoder, list) return .Err(unreadableAnswer())
+    var items = decoder.Items(list)
+    if !items.Next(decoder) return .Err(unreadableAnswer())
+    agent.Member(decoder, items.Value, "message")
+}
+
+fn parseChat(decoder gojson.Decoder, ollama bool) Result<chatReply, String> {
+    const message = chatMessage(decoder, ollama) else {
+        return .Err(unreadableAnswer())
+    }
+    if !agent.IsObject(decoder, message) return .Err(unreadableAnswer())
+    match agent.Member(decoder, message, "tool_calls") {
+        Ok(calls): {
+            if nonemptyChatList(decoder, calls) {
+                return .Ok(.Calls(agent.RawOf(decoder, message)))
+            }
+        }
+        Err(_): {}
+    }
+    .Ok(.Answer(fieldText(decoder, message, "content")))
+}
+
+fn nonemptyChatList(decoder gojson.Decoder, list gojson.Value) bool {
+    if !agent.IsList(decoder, list) return false
+    var items = decoder.Items(list)
+    items.Next(decoder)
+}
+
+fn callChatTools(
+    &client modelMcp,
+    message String,
+    ollama bool
+) Result<String, String> {
+    const decoder = agent.ReadDocument(message) else {
+        return .Err(unreadableAnswer())
+    }
+    const list = agent.Member(decoder, decoder.Root(), "tool_calls") else {
+        return .Err(unreadableAnswer())
+    }
+    var items = decoder.Items(list)
+    var out = text.NewBuilder()
+    while items.Next(decoder) {
+        const result = runChatTool(&client, decoder, items.Value, ollama)
+        else problem { return .Err(problem) }
+        appendText(&out, "," + result)
+    }
+    const results = out.Finish() else { return .Err("out of memory") }
+    .Ok(results)
+}
+
+fn runChatTool(
+    &client modelMcp,
+    decoder gojson.Decoder,
+    entry gojson.Value,
+    ollama bool
+) Result<String, String> {
+    const function = agent.Member(decoder, entry, "function") else {
+        return .Err(unreadableAnswer())
+    }
+    const nameValue = agent.Member(decoder, function, "name") else {
+        return .Err(unreadableAnswer())
+    }
+    const name = agent.TextOf(decoder, nameValue) else {
+        return .Err(unreadableAnswer())
+    }
+    const input = chatArguments(decoder, function, ollama) else problem {
+        return .Err(problem)
+    }
+    const output = mcpTool(&client, name, input)
+    else problem { return .Err(problem) }
+    if ollama return .Ok(providerMessage("tool", output))
+    const id = match agent.Member(decoder, entry, "id") {
+        Ok(value): agent.RawOf(decoder, value)
+        Err(_): "\"\""
+    }
+    .Ok("{\"role\":\"tool\",\"tool_call_id\":" + id +
+        ",\"content\":" + agent.Quote(output) + "}")
+}
+
+fn validArguments(input String) String {
+    const decoder = agent.ReadDocument(input) else { return "{}" }
+    agent.RawOf(decoder, decoder.Root())
+}
+
+fn chatArguments(
+    decoder gojson.Decoder,
+    function gojson.Value,
+    ollama bool
+) Result<String, String> {
+    if !ollama {
+        return .Ok(validArguments(fieldText(decoder, function, "arguments")))
+    }
+    const input = agent.Member(decoder, function, "arguments") else {
+        return .Err(unreadableAnswer())
+    }
+    .Ok(agent.RawOf(decoder, input))
+}

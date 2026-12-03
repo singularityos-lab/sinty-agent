@@ -1,0 +1,245 @@
+package main
+
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+import wayland
+
+struct clipboardOffer {
+    object u32
+    mimes texts.List
+}
+
+struct clipboardLink {
+    manager u32
+    device u32
+    selected u32
+    source u32
+    retired own collections.Queue<u32>
+    items own collections.Queue<clipboardData>
+    sends own collections.Queue<clipboardSend>
+    offers own collections.Queue<clipboardOffer>
+}
+
+struct clipboardData {
+    mime String
+    data own bytes.Bytes
+}
+
+fn newClipboardLink() clipboardLink {
+    clipboardLink {
+        manager = 0 device = 0 selected = 0 source = 0
+        retired = collections.NewQueue<u32>()
+        items = collections.NewQueue<clipboardData>()
+        sends = collections.NewQueue<clipboardSend>()
+        offers = collections.NewQueue<clipboardOffer>()
+    }
+}
+
+fn bindClipboardDevice(&link displayLink) void {
+    if link.clipboard.manager == 0 || link.seat == 0 return
+    const device = link.connection.NewId()
+    var request = wayland.NewRequest(link.clipboard.manager, 1)
+    request.U32(device)
+    request.U32(link.seat)
+    displaySend(&link, &request)
+    link.clipboard.device = device
+}
+
+fn preserveClipboardOffer(&link displayLink, object u32) void {
+    var count = link.clipboard.offers.Len()
+    while count > 0 {
+        match link.clipboard.offers.Dequeue() {
+            Some(offer): {
+                if offer.object == object {
+                    link.clipboard.offers.Enqueue($offer)
+                } else {
+                    displayCall(&link, offer.object, 1, 0)
+                }
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn clipboardDeviceEvent(&link displayLink, event wayland.Event) void {
+    if event.Opcode == 2 {
+        preserveClipboardOffer(&link, 0)
+        displayCall(&link, event.Object, 1, 0)
+        link.clipboard.selected = 0
+        link.clipboard.device = 0
+        return
+    }
+    var args = wayland.ArgsOf(event)
+    const object = args.U32()
+    if args.Short return
+    if event.Opcode == 0 && object != 0 {
+        link.clipboard.offers.Enqueue(clipboardOffer {
+            object = object mimes = texts.NewList()
+        })
+        return
+    }
+    if event.Opcode == 1 { link.clipboard.selected = object }
+    if event.Opcode == 1 || event.Opcode == 3 {
+        const keep = link.clipboard.selected
+        preserveClipboardOffer(&link, keep)
+    }
+}
+
+fn clipboardOfferEvent(
+    &offers collections.Queue<clipboardOffer>,
+    event wayland.Event
+) bool {
+    var count = offers.Len()
+    var handled = false
+    while count > 0 {
+        match offers.Dequeue() {
+            Some(found): {
+                var offer = found
+                if offer.object == event.Object {
+                    handled = true
+                    if event.Opcode == 0 {
+                        var args = wayland.ArgsOf(event)
+                        const mime = args.Text()
+                        if !args.Short { offer.mimes.Append($mime) }
+                    }
+                }
+                offers.Enqueue($offer)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    handled
+}
+
+fn clipDisplayEvent(&link displayLink, event wayland.Event) bool {
+    if link.clipboard.device != 0 && event.Object == link.clipboard.device {
+        clipboardDeviceEvent(&link, event)
+        return true
+    }
+    if clipSourceEvent(&link, event) return true
+    if event.Object < 4278190080 return false
+    clipboardOfferEvent(&link.clipboard.offers, event)
+}
+
+fn clipMimeMatches(kind String, mime String) bool {
+    if kind == "" return true
+    if kind == "image" return text.StartsWith(mime, "image/")
+    if kind == "files" return mime == "text/uri-list"
+    if kind == "html" return mime == "text/html"
+    if kind == "text" {
+        return text.StartsWith(mime, "text/plain") ||
+            mime == "UTF8_STRING" || mime == "STRING" || mime == "TEXT"
+    }
+    kind == mime
+}
+
+fn chooseClipMime(mimes texts.List, kind String) String {
+    const preference = [
+        "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp",
+        "image/svg+xml", "text/uri-list", "text/plain;charset=utf-8",
+        "text/plain", "UTF8_STRING", "STRING", "TEXT", "text/html"
+    ]
+    for mime in preference {
+        if clipMimeMatches(kind, mime) && mimes.Find(mime) >= 0 {
+            return text.Copy(mime)
+        }
+    }
+    var index = 0
+    while index < mimes.Len() {
+        const mime = mimes.At(index)
+        if clipMimeMatches(kind, mime) &&
+            (kind != "" || text.StartsWith(mime, "image/")) { return mime }
+        index += 1
+    }
+    ""
+}
+
+fn selectedClipMime(&clip clipboardLink, kind String) String {
+    var count = clip.offers.Len()
+    var mime = ""
+    while count > 0 {
+        match clip.offers.Dequeue() {
+            Some(offer): {
+                if offer.object == clip.selected {
+                    mime = chooseClipMime(offer.mimes, kind)
+                }
+                clip.offers.Enqueue($offer)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    mime
+}
+
+fn clipTransferFailure() String {
+    "the clipboard could not be used: the application that copied may " +
+        "have closed"
+}
+
+fn clipFormatFailure(kind String) String {
+    if kind == "" return "the clipboard holds no content that can be read"
+    "the clipboard holds no " + kind
+}
+
+enum clipboardInput {
+    Pipe(clipboardPipe)
+    Local(clipboardData)
+}
+
+struct clipboardPipe {
+    mime String
+    fd i32
+}
+
+fn receiveClipboard(&link displayLink, object u32, mime String)
+Result<i32, String> {
+    const pipe = linux.Pipe() else { return .Err(clipTransferFailure()) }
+    var receive = wayland.NewRequest(object, 0)
+    receive.Text(mime)
+    receive.Pass(pipe.Writer)
+    displaySend(&link, &receive)
+    linux.CloseDescriptor(pipe.Writer)
+    if link.failed {
+        linux.CloseDescriptor(pipe.Reader)
+        return .Err(clipTransferFailure())
+    }
+    .Ok(pipe.Reader)
+}
+
+fn selectedClip(&link displayLink, kind String) Result<clipboardInput, String> {
+    if link.clipboard.device == 0 {
+        return .Err("the compositor does not let Sinty AI use the clipboard")
+    }
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    if link.clipboard.source != 0 {
+        const mime = sourceClipMime(&link.clipboard.items, kind)
+        if mime == "" return .Err(clipFormatFailure(kind))
+        const data = copySourceBytes(&link.clipboard.items, mime) else {
+            return .Err(clipTransferFailure())
+        }
+        return .Ok(.Local(clipboardData { mime = mime data = data }))
+    }
+    const object = link.clipboard.selected
+    if object == 0 return .Err("the clipboard is empty")
+    const mime = selectedClipMime(&link.clipboard, kind)
+    if mime == "" return .Err(clipFormatFailure(kind))
+    const fd = receiveClipboard(&link, object, mime) else why {
+        return .Err(why)
+    }
+    .Ok(.Pipe(clipboardPipe { mime = mime fd = fd }))
+}
+
+fn openClipboard(&display waylandDesktop, kind String)
+Result<clipboardInput, String> {
+    const opened = displayConnection(&display) else why { return .Err(why) }
+    var link = opened
+    const result = selectedClip(&link, kind)
+    display.link = .Some(link)
+    result
+}

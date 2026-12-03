@@ -1,0 +1,246 @@
+package main
+
+import std.bytes
+
+extern c fn compressedCapacity(size usize) usize as compressBound
+extern c fn pngCompress(
+    output *u8,
+    &size usize,
+    input *const u8,
+    length usize,
+    level i32
+) i32 as compress2
+extern c fn pngCRC(seed usize, data *const u8, size u32) usize as crc32
+
+struct captureRGB {
+    red u64
+    green u64
+    blue u64
+}
+
+struct captureSize {
+    width u64
+    height u64
+    step u64
+}
+
+fn captureStep(frame captureFrame) u64 {
+    const wider = frame.width > frame.height
+    const big = frame.width if wider else frame.height
+    const rounded = u64.From(big) + 1567
+    rounded / 1568
+}
+
+fn pixelAverage(
+    input *const u8,
+    frame captureFrame,
+    x u64,
+    y u64,
+    step u64
+) captureRGB {
+    var red u64 = 0
+    var green u64 = 0
+    var blue u64 = 0
+    const height = u64.From(frame.height)
+    const rowSize = u64.From(frame.stride)
+    const forward = captureRedFirst(frame.format)
+    var dy u64 = 0
+    // SAFETY: the capture buffer was validated and blocks fit its extent.
+    unsafe {
+        while dy < step {
+            const row = y * step + dy
+            const rowIndex = height - 1 - row if frame.invert else row
+            const base = rowIndex * rowSize + x * step * 4
+            var dx u64 = 0
+            while dx < step {
+                const at = usize.From(base + dx * 4)
+                const first = u64.From(*(input + at))
+                const middle = u64.From(*(input + at + 1))
+                const last = u64.From(*(input + at + 2))
+                red += first if forward else last
+                green += middle
+                blue += last if forward else first
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+    const samples = step * step
+    captureRGB {
+        red = red / samples green = green / samples blue = blue / samples
+    }
+}
+
+fn pixelByte(value u64) u8 {
+    const channel = u8.From(value) else { return 0 }
+    channel
+}
+
+fn prepareCaptureRGB(
+    frame captureFrame,
+    source *const u8,
+    output *u8,
+    size captureSize
+) void {
+    var y u64 = 0
+    var at usize = 0
+    // SAFETY: the RGB allocation has a filter byte plus 3 bytes per pixel.
+    unsafe {
+        while y < size.height {
+            *(output + at) = 0
+            at += 1
+            var x u64 = 0
+            while x < size.width {
+                const value = pixelAverage(source, frame, x, y, size.step)
+                *(output + at) = pixelByte(value.red)
+                *(output + at + 1) = pixelByte(value.green)
+                *(output + at + 2) = pixelByte(value.blue)
+                at += 3
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+fn captureCompressed(frame captureFrame, data bytes.Bytes, size captureSize)
+Result<own bytes.Bytes, String> {
+    const length = data.Len() else { return .Err("invalid pixels") }
+    const rawSize = (size.width * 3 + 1) * size.height
+    // SAFETY: both allocated arrays outlive RGB preparation and compression.
+    unsafe {
+        const source = nativeAllocate(usize.From(length))
+        const output = nativeAllocate(usize.From(rawSize))
+        const result = compressCaptureRGB(frame, data, size,
+            source, output, length, rawSize)
+        nativeFree(output)
+        nativeFree(source)
+        return result
+    }
+}
+
+fn compressCaptureRGB(
+    frame captureFrame,
+    data bytes.Bytes,
+    size captureSize,
+    source *u8,
+    output *u8,
+    length u64,
+    rawSize u64
+) Result<own bytes.Bytes, String> {
+    // SAFETY: the caller holds two independent buffers of the given lengths.
+    unsafe {
+        data.CopyToRaw(source, length) else {
+            return .Err("invalid pixels")
+        }
+        prepareCaptureRGB(frame, source, output, size)
+        return deflateCaptureRGB(output, usize.From(rawSize))
+    }
+}
+
+fn deflateCaptureRGB(source *const u8, length usize)
+Result<own bytes.Bytes, String> {
+    // SAFETY: compressBound supplies the required size for the zlib output.
+    unsafe {
+        var capacity = compressedCapacity(length)
+        const output = nativeAllocate(capacity)
+        if pngCompress(output, &capacity, source, length, 6) != 0 {
+            nativeFree(output)
+            return .Err("cannot compress the capture")
+        }
+        const copied = bytes.CopyFromRaw(output, u64.From(capacity))
+        nativeFree(output)
+        const data = copied else { return .Err("out of memory") }
+        return .Ok(data)
+    }
+}
+
+fn appendPNG32(&out bytes.Builder, value u64) Result<void, bytes.Error> {
+    out.WriteByte((value >> 24) & 255) else why { return .Err(why) }
+    out.WriteByte((value >> 16) & 255) else why { return .Err(why) }
+    out.WriteByte((value >> 8) & 255) else why { return .Err(why) }
+    out.WriteByte(value & 255)
+}
+
+fn capturePNGCRC(data bytes.Bytes, length u64)
+Result<u64, bytes.Error> {
+    const size = u32.From(length) else { return .Err(.OutOfBounds) }
+    // SAFETY: zlib reads only length bytes from the temporary allocation.
+    unsafe {
+        const raw = nativeAllocate(usize.From(length))
+        match data.CopyToRaw(raw, length) {
+            Ok: {}
+            Err(why): {
+                nativeFree(raw)
+                return .Err(why)
+            }
+        }
+        const value = pngCRC(0, raw, size)
+        nativeFree(raw)
+        return .Ok(u64.From(value))
+    }
+}
+
+fn appendPNGChunk(&out bytes.Builder, tag String, data bytes.Bytes)
+Result<void, bytes.Error> {
+    const length = data.Len() else why { return .Err(why) }
+    const builder = bytes.NewBuilder(length + 4)
+    else why { return .Err(why) }
+    var part = builder
+    part.Write(bytes.FromText(tag)) else why { return .Err(why) }
+    part.Write(data) else why { return .Err(why) }
+    const contents = part.Finish() else why { return .Err(why) }
+    const checksum = capturePNGCRC(contents, length + 4)
+    else why { return .Err(why) }
+    appendPNG32(&out, length) else why { return .Err(why) }
+    out.Write(contents) else why { return .Err(why) }
+    appendPNG32(&out, checksum)
+}
+
+fn capturePNGHeader(size captureSize) Result<own bytes.Bytes, bytes.Error> {
+    const builder = bytes.NewBuilder(13) else why { return .Err(why) }
+    var out = builder
+    appendPNG32(&out, size.width) else why { return .Err(why) }
+    appendPNG32(&out, size.height) else why { return .Err(why) }
+    const fixed [5]u64 = [8, 2, 0, 0, 0]
+    for octet in fixed {
+        out.WriteByte(octet) else why { return .Err(why) }
+    }
+    out.Finish()
+}
+
+fn capturePNGFile(size captureSize, compressed bytes.Bytes)
+Result<own bytes.Bytes, bytes.Error> {
+    const length = compressed.Len() else why { return .Err(why) }
+    const builder = bytes.NewBuilder(length + 57)
+    else why { return .Err(why) }
+    var out = builder
+    const signature [8]u64 = [137, 80, 78, 71, 13, 10, 26, 10]
+    for octet in signature {
+        out.WriteByte(octet) else why { return .Err(why) }
+    }
+    const header = capturePNGHeader(size) else why { return .Err(why) }
+    appendPNGChunk(&out, "IHDR", header) else why { return .Err(why) }
+    appendPNGChunk(&out, "IDAT", compressed) else why { return .Err(why) }
+    appendPNGChunk(&out, "IEND", bytes.FromText(""))
+    else why { return .Err(why) }
+    out.Finish()
+}
+
+fn encodeCapturePNG(frame captureFrame, data bytes.Bytes, step u64)
+Result<String, String> {
+    if step == 0 return .Err("invalid pixels")
+    const size = captureSize {
+        width = u64.From(frame.width) / step
+        height = u64.From(frame.height) / step
+        step = step
+    }
+    if size.width == 0 || size.height == 0 return .Err("invalid pixels")
+    const compressed = captureCompressed(frame, data, size)
+    else why { return .Err(why) }
+    const png = capturePNGFile(size, compressed)
+    else { return .Err("cannot encode the capture") }
+    const image = bytes.EncodeBase64(png)
+    else { return .Err("cannot encode the capture") }
+    .Ok(image)
+}

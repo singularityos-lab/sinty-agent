@@ -1,0 +1,195 @@
+package main
+
+import linux
+import std.bytes
+import std.text
+
+extern c fn quoteShell(word *const u8) *u8 as g_shell_quote
+
+enum providerLocation {
+    Host
+    Guest
+    Missing
+}
+
+struct providerChild {
+    pid i32
+    input i32
+    output i32
+}
+
+fn missingProviderProgram() String {
+    "the program of this provider is not installed here or in dsh"
+}
+
+fn providerUnavailable() String {
+    "the provider did not answer"
+}
+
+fn providerLocationFor(program String) providerLocation {
+    if linux.FindProgram("dsh") != "" && existsInGuest(program) return .Guest
+    if linux.FindProgram(program) != "" return .Host
+    .Missing
+}
+
+fn existsInGuest(program String) bool {
+    const arguments = "dsh\0-c\0command -v " + program + "\0"
+    const tool = linux.NewTool("dsh", arguments)
+    const result = linux.RunTool(tool) else { return false }
+    result.Succeeded()
+}
+
+fn shellWord(word String) String {
+    // SAFETY: g_shell_quote owns its result and borrows the input.
+    unsafe {
+        const input = terminated(word)
+        if isNull(input) return ""
+        const quoted = quoteShell(input)
+        freeText(input)
+        const result = nativeText(quoted)
+        freeText(quoted)
+        return result
+    }
+}
+
+fn argumentWord(word String) String {
+    match text.Find(word, "\0") {
+        Some(end): {
+            const prefix = text.Slice(word, 0, end) else { return "" }
+            return prefix
+        }
+        None: text.Copy(word)
+    }
+}
+
+fn guestArguments(arguments String) String {
+    var command = text.NewBuilder()
+    appendText(&command, "exec")
+    var remaining = text.Copy(arguments)
+    while remaining != "" {
+        match text.Find(remaining, "\0") {
+            Some(boundary): {
+                const word = text.Slice(remaining, 0, boundary)
+                else { return "" }
+                appendText(&command, " " + shellWord(word))
+                const tail = text.Slice(
+                    remaining, boundary + 1, text.ByteLen(remaining)
+                ) else { return "" }
+                remaining = tail
+            }
+            None: { return "" }
+        }
+    }
+    const result = command.Finish() else { return "" }
+    "dsh\0-c\0" + result + "\0"
+}
+
+fn providerProgram(
+    name String,
+    arguments String,
+    guest bool
+) Result<linux.Program, String> {
+    var program = text.Copy(name)
+    if guest { program = "dsh" }
+    const file = linux.FindProgram(program)
+    if file == "" return .Err(missingProviderProgram())
+    if !guest return .Ok(linux.NewProgram(file, arguments))
+    const packed = guestArguments(arguments)
+    if packed == "" return .Err("out of memory")
+    .Ok(linux.NewProgram(file, packed))
+}
+
+fn readChildOutput(fd i32) Result<String, String> {
+    const created = bytes.NewBuilder(18446744073709551615)
+    else { return .Err("out of memory") }
+    var collected = created
+    while true {
+        const data = linux.ReadSome(fd, 65536) else {
+            return .Err(providerUnavailable())
+        }
+        const count = data.Len() else { return .Err(providerUnavailable()) }
+        if count == 0 break
+        match collected.Write(data) {
+            Ok: {}
+            Err(_): { return .Err("out of memory") }
+        }
+    }
+    const output = collected.Finish() else { return .Err("out of memory") }
+    const value = output.Text() else { return .Err(unreadableAnswer()) }
+    .Ok(value)
+}
+
+fn spawnClaude(program linux.Program) Result<String, String> {
+    const pipe = linux.Pipe() else { return .Err(missingProviderProgram()) }
+    var child = programCopy(program)
+    child.Output = pipe.Writer
+    child.Error = 2
+    const started = linux.Start(child)
+    linux.CloseDescriptor(pipe.Writer)
+    const pid = started else {
+        linux.CloseDescriptor(pipe.Reader)
+        return .Err(missingProviderProgram())
+    }
+    const output = readChildOutput(pipe.Reader)
+    linux.CloseDescriptor(pipe.Reader)
+    const succeeded = match linux.WaitFor(pid) {
+        Ok(status): status.Code == 0 && status.Signal == 0
+        Err(_): false
+    }
+    const textOut = output else problem { return .Err(problem) }
+    const said = trimKey(textOut)
+    if !succeeded {
+        if said != "" { modelStderr(said + "\n") }
+        return .Err(providerUnavailable())
+    }
+    .Ok(said)
+}
+
+fn programCopy(program linux.Program) linux.Program {
+    var result = linux.NewProgram(program.Path, program.Arguments)
+    result.Environment = linux.Environment()
+    result
+}
+
+fn spawnCodex(program linux.Program) Result<providerChild, String> {
+    const input = linux.Pipe() else { return .Err(missingProviderProgram()) }
+    const output = linux.Pipe() else {
+        closeProviderPipe(input)
+        return .Err(missingProviderProgram())
+    }
+    var child = programCopy(program)
+    child.Input = input.Reader
+    child.Output = output.Writer
+    const started = linux.Start(child)
+    linux.CloseDescriptor(input.Reader)
+    linux.CloseDescriptor(output.Writer)
+    const pid = started else {
+        linux.CloseDescriptor(input.Writer)
+        linux.CloseDescriptor(output.Reader)
+        return .Err(missingProviderProgram())
+    }
+    .Ok(providerChild { pid = pid input = input.Writer output = output.Reader })
+}
+
+fn closeProviderPipe(pair linux.PipeEnds) void {
+    linux.CloseDescriptor(pair.Reader)
+    linux.CloseDescriptor(pair.Writer)
+}
+
+fn closeProviderChild(child providerChild) void {
+    linux.CloseDescriptor(child.input)
+    linux.CloseDescriptor(child.output)
+    // The app server belongs to this request.
+    discard linux.Signal(child.pid, 15)
+    var tries = 0
+    while tries < 20 {
+        const ended = linux.Collect(child.pid) else { return }
+        if ended.Process != 0 return
+        sleepMicros(10000)
+        tries += 1
+    }
+    // A child that ignores SIGTERM still owns the request's resources.
+    discard linux.End(child.pid)
+    // Collect only this child if the kernel still has its exit record.
+    discard linux.WaitFor(child.pid)
+}

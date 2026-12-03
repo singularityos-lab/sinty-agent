@@ -1,0 +1,113 @@
+package main
+
+import std.bytes
+import std.text
+
+extern c fn webSession() *void as soup_session_new
+extern c fn webAgent(session *void, name *const u8) void
+as soup_session_set_user_agent
+extern c fn webTimeout(session *void, seconds u32) void
+as soup_session_set_timeout
+extern c fn webMessage(method *const u8, url *const u8)
+*void as soup_message_new
+extern c fn webRequestHeaders(message *void) *void
+as soup_message_get_request_headers
+extern c fn webReplaceHeader(headers *void, name *const u8, value *const u8)
+void as soup_message_headers_replace
+extern c fn webResponseHeaders(message *void) *void
+as soup_message_get_response_headers
+extern c fn webContentType(headers *void, params *void) *const u8
+as soup_message_headers_get_content_type
+extern c fn webUri(message *void) *void as soup_message_get_uri
+extern c fn webUriString(uri *void) *u8 as g_uri_to_string
+extern c fn webStatus(message *void) u32 as soup_message_get_status
+
+extern c fn webFormBytes(data *const u8, size usize) *void as g_bytes_new
+extern c fn releaseWebFormBytes(data *void) void as g_bytes_unref
+extern c fn setWebForm(message *void, kind *const u8, data *void) void
+as soup_message_set_request_body_from_bytes
+
+struct webReply {
+    body own bytes.Bytes
+    mime String
+    url String
+    status u32
+}
+
+fn webAddress(url String) bool {
+    text.StartsWith(url, "http://") || text.StartsWith(url, "https://")
+}
+
+fn newWebMessage(url String, form String) *void {
+    // SAFETY: libsoup copies the address and owns the headers and body.
+    unsafe {
+        const address = daemonCString(url)
+        if isNull(address) return null<*void>()
+        const method = if form == "" { cString("GET") } else { cString("POST") }
+        const msg = webMessage(method, address)
+        nativeFree(address)
+        if isNull(msg) return msg
+        if prepareWebMessage(msg, form) return msg
+        releaseFile(msg)
+        return null<*void>()
+    }
+}
+
+fn newWebSession() *void {
+    // SAFETY: the session copies its user agent during setup.
+    unsafe {
+        const session = webSession()
+        if isNull(session) return session
+        const userAgent = daemonCString("Mozilla/5.0 (X11; Linux x86_64) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 " +
+            "Safari/537.36")
+        if !isNull(userAgent) { webAgent(session, userAgent) }
+        nativeFree(userAgent)
+        webTimeout(session, 60)
+        return session
+    }
+}
+
+fn prepareWebMessage(msg *void, form String) bool {
+    // SAFETY: the live message owns the headers and retains its form body.
+    unsafe {
+        if form == "" {
+            webReplaceHeader(webRequestHeaders(msg),
+                cString("Accept-Language"), cString("en,it;q=0.8"))
+            return true
+        }
+        const raw = daemonCString(form)
+        if isNull(raw) return false
+        const data = webFormBytes(raw, len(form))
+        nativeFree(raw)
+        if isNull(data) return false
+        setWebForm(msg, cString("application/x-www-form-urlencoded"), data)
+        releaseWebFormBytes(data)
+        return true
+    }
+}
+
+struct webResponseInfo {
+    mime String
+    url String
+    status u32
+}
+
+fn webResponse(msg *void, $body own bytes.Bytes) webReply {
+    const webResponseInfo { mime, url, status } = webResponseDetails(msg)
+    webReply { body = $body mime = mime url = url status = status }
+}
+
+fn webResponseDetails(msg *void) webResponseInfo {
+    // SAFETY: the message owns its headers and final URI.
+    unsafe {
+        const headers = webResponseHeaders(msg)
+        const mime = nativeText(webContentType(headers, null<*void>()))
+        const uri = webUriString(webUri(msg))
+        const address = nativeText(uri)
+        nativeFree(uri)
+        return webResponseInfo {
+            mime = mime url = address status = webStatus(msg)
+        }
+    }
+}

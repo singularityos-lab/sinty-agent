@@ -1,0 +1,197 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.io
+import std.text
+
+fn acpSend(document String) void {
+    // When the editor closes stdout, there is no way to report the write.
+    discard io.WriteStdoutText(document + "\n")
+}
+
+fn acpReply(id String, result String) void {
+    acpSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}")
+}
+
+fn acpFailure(id String, code i32, problem String) void {
+    acpSend("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" +
+        format.I32(code) + ",\"message\":" + agent.Quote(problem) + "}}")
+}
+
+fn acpInitialize(id String) void {
+    acpReply(id, "{\"protocolVersion\":1,\"agentCapabilities\":{" +
+        "\"loadSession\":false,\"promptCapabilities\":{" +
+        "\"image\":false,\"audio\":false,\"embeddedContext\":true}}," +
+        "\"agentInfo\":{\"name\":\"sinty\",\"title\":\"Sinty AI\"," +
+        "\"version\":\"1.0\"},\"authMethods\":[]}")
+}
+
+fn acpNewSession(
+    table *void,
+    id String,
+    decoder gojson.Decoder,
+    params Option<gojson.Value>
+) void {
+    const directory = match params {
+        Some(arguments): fieldText(decoder, arguments, "cwd")
+        None: ""
+    }
+    const session = addSession(table, directory) else problem {
+        acpFailure(id, -32603, problem)
+        return
+    }
+    acpReply(id, "{\"sessionId\":" + agent.Quote(session) + "}")
+}
+
+fn acpHandlePrompt(
+    table *void,
+    id String,
+    decoder gojson.Decoder,
+    params Option<gojson.Value>,
+    answer fn(String) Result<String, String>
+) void {
+    match params {
+        Some(arguments): {
+            acpPromptParams(table, id, decoder, arguments, answer)
+        }
+        None: acpFailure(id, -32602, "missing sessionId")
+    }
+}
+
+fn acpPromptParams(
+    table *void,
+    id String,
+    decoder gojson.Decoder,
+    params gojson.Value,
+    answer fn(String) Result<String, String>
+) void {
+    const sessionValue = agent.Member(decoder, params, "sessionId") else {
+        acpFailure(id, -32602, "missing sessionId")
+        return
+    }
+    const session = agent.TextOf(decoder, sessionValue) else {
+        acpFailure(id, -32602, "missing sessionId")
+        return
+    }
+    match findSession(table, session) {
+        Some(directory): {
+            const list = agent.Member(decoder, params, "prompt") else {
+                acpFailure(id, -32602, "missing prompt")
+                return
+            }
+            if !agent.IsList(decoder, list) {
+                acpFailure(id, -32602, "missing prompt")
+                return
+            }
+            const question = acpPromptText(decoder, list, directory)
+            acpTurn(id, session, directory, question, answer)
+            return
+        }
+        None: acpFailure(id, -32602, "unknown session")
+    }
+}
+
+fn acpTurn(
+    id String,
+    session String,
+    directory String,
+    question String,
+    answer fn(String) Result<String, String>
+) void {
+    const end = "{\"stopReason\":\"end_turn\"}"
+    if question == "" {
+        acpReply(id, end)
+        return
+    }
+    const framed = acpQuestion(directory, question)
+    const history = loadMemory(session)
+    const reply = answer(prompt(history, "", framed)) else problem {
+        acpFailure(id, -32603, problem)
+        return
+    }
+    saveMemory(session, history, framed, reply)
+    acpSend("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{" +
+        "\"sessionId\":" + agent.Quote(session) + ",\"update\":{" +
+        "\"sessionUpdate\":\"agent_message_chunk\",\"content\":" +
+        "{\"type\":\"text\",\"text\":" + agent.Quote(reply) + "}}}}")
+    acpReply(id, end)
+}
+
+fn acpQuestion(directory String, question String) String {
+    if directory == "" return text.Copy(question)
+    "The user works in the folder " + directory + " in Edit.\n\n" + question
+}
+
+fn acpDispatch(
+    table *void,
+    line String,
+    answer fn(String) Result<String, String>
+) void {
+    const decoder = agent.ReadDocument(line) else {
+        acpFailure("null", -32700, "parse error")
+        return
+    }
+    const request = decoder.Root()
+    const method = agent.Member(decoder, request, "method") else { return }
+    const name = agent.TextOf(decoder, method) else { return }
+    const value = agent.Member(decoder, request, "id") else { return }
+    const id = agent.RawOf(decoder, value)
+    const arguments = agent.Member(decoder, request, "params")
+    const params Option<gojson.Value> = match arguments {
+        Ok(arguments): .Some(arguments)
+        Err(_): .None
+    }
+    if name == "initialize" {
+        acpInitialize(id)
+        return
+    }
+    if name == "authenticate" || name == "session/set_mode" {
+        acpReply(id, "[]")
+        return
+    }
+    if name == "session/new" {
+        acpNewSession(table, id, decoder, params)
+        return
+    }
+    if name == "session/prompt" {
+        acpHandlePrompt(table, id, decoder, params, answer)
+        return
+    }
+    acpFailure(id, -32601, "method not found")
+}
+
+fn acpReadLoop(
+    &reader lineReader,
+    table *void,
+    answer fn(String) Result<String, String>
+) void {
+    while true {
+        match inputLine(&reader) {
+            Ok(raw): {
+                match raw {
+                    Some(line): {
+                        const request = trimInput(line)
+                        if request != "" { acpDispatch(table, request, answer) }
+                    }
+                    None: { return }
+                }
+            }
+            Err(problem): acpFailure("null", -32700, problem)
+        }
+    }
+}
+
+fn acpServe(answer fn(String) Result<String, String>) void {
+    match openLines(0) {
+        Some(input): {
+            var reader = input
+            const table = newSessions()
+            acpReadLoop(&reader, table, answer)
+            closeSessions(table)
+            closeLines(reader)
+        }
+        None: {}
+    }
+}

@@ -1,0 +1,8 @@
+package main
+
+
+test "a NUL in a provider argument cannot add a flag" {
+    expect(argumentWord("hello\0--other") == "hello")
+    expect(argumentWord("plain text\nsecond line") == "plain text\nsecond line")
+    expect(argumentWord("\0--other") == "")
+}

@@ -1,0 +1,70 @@
+package main
+
+import gojson
+import sinty.agent
+
+struct codexRPC {
+    output i32
+    input lineReader
+}
+
+fn rpcSend(output i32, document String) Result<void, String> {
+    if !sendMcp(output, document + "\n") return .Err(providerUnavailable())
+    .Ok
+}
+
+fn rpcNext(&rpc codexRPC) Result<own gojson.Decoder, String> {
+    while true {
+        match inputLine(&rpc.input) {
+            Ok(raw): {
+                match raw {
+                    Some(line): {
+                        const decoder = agent.ReadDocument(line)
+                        else { continue }
+                        if agent.IsObject(decoder, decoder.Root()) {
+                            return .Ok(decoder)
+                        }
+                    }
+                    None: { return .Err(providerUnavailable()) }
+                }
+            }
+            Err(_): {}
+        }
+    }
+    .Err(providerUnavailable())
+}
+
+fn rpcReject(output i32, id String) Result<void, String> {
+    rpcSend(output, "{\"id\":" + id +
+        ",\"error\":{\"code\":-32601,\"message\":\"" +
+        "Sinty allows only its own tools\"}}")
+}
+
+fn rpcResult(&rpc codexRPC, expected i64) Result<String, String> {
+    while true {
+        const decoder = rpcNext(&rpc) else problem { return .Err(problem) }
+        const root = decoder.Root()
+        const id = agent.Member(decoder, root, "id") else { continue }
+        if rpcHas(decoder, root, "method") {
+            match rpcReject(rpc.output, agent.RawOf(decoder, id)) {
+                Ok: { continue }
+                Err(problem): { return .Err(problem) }
+            }
+        }
+        const number = agent.IntegerOf(decoder, id) else { continue }
+        if number != expected continue
+        if rpcHas(decoder, root, "error") return .Err(providerUnavailable())
+        const result = agent.Member(decoder, root, "result") else {
+            return .Err(unreadableAnswer())
+        }
+        return .Ok(agent.RawOf(decoder, result))
+    }
+    .Err(providerUnavailable())
+}
+
+fn rpcHas(decoder gojson.Decoder, object gojson.Value, key String) bool {
+    match agent.Member(decoder, object, key) {
+        Ok(_): true
+        Err(_): false
+    }
+}

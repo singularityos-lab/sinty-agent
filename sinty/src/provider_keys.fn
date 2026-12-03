@@ -1,0 +1,150 @@
+package main
+
+import linux
+import std.text
+
+extern c fn providerEnv(name *const u8) *const u8 as g_getenv
+extern c fn secretSchemaNew(
+    name *const u8,
+    flags i32,
+    attributes *void
+) *void as secret_schema_newv
+extern c fn secretSchemaRelease(schema *void) void as secret_schema_unref
+extern c fn secretLookup(
+    schema *void,
+    attributes *void,
+    cancel *void,
+    errorOut *void
+) *u8 as secret_password_lookupv_sync
+extern c fn secretStore(
+    schema *void,
+    attributes *void,
+    collection *const u8,
+    label *const u8,
+    password *const u8,
+    cancel *void,
+    errorOut *void
+) i32 as secret_password_storev_sync
+extern c fn secretRelease(password *u8) void as secret_password_free
+extern c fn clearMemory(data *void, size usize) void as explicit_bzero
+
+fn missingKey() String {
+    "no key for this provider: save one with sinty key PROVIDER"
+}
+
+fn providerSchema() *void {
+    // SAFETY: libsecret copies the attribute definition from the table.
+    unsafe {
+        const types = newSessions()
+        const name = terminated("provider")
+        if isNull(name) {
+            closeSessions(types)
+            return null<*void>()
+        }
+        discard hashPut(types, name, null<*void>())
+        const schema = secretSchemaNew(cString("dev.sinty.agent.Key"), 0, types)
+        closeSessions(types)
+        return schema
+    }
+}
+
+fn providerAttributes(provider String) *void {
+    // SAFETY: the hash table owns both allocated strings once inserted.
+    unsafe {
+        const key = terminated("provider")
+        const name = terminated(provider)
+        if isNull(key) || isNull(name) {
+            freeText(key)
+            freeText(name)
+            return null<*void>()
+        }
+        const attrs = newSessions()
+        discard hashPut(attrs, key, name)
+        return attrs
+    }
+}
+
+fn lookupProviderKey(provider String) Result<String, String> {
+    // SAFETY: the environment value or returned password lives until copied.
+    unsafe {
+        const fromEnv = providerEnv(cString("SINTY_AGENT_API_KEY"))
+        if !isNull(fromEnv) return .Ok(nativeText(fromEnv))
+        const attrs = providerAttributes(provider)
+        if isNull(attrs) return .Err("out of memory")
+        const schema = providerSchema()
+        if isNull(schema) {
+            closeSessions(attrs)
+            return .Err(missingKey())
+        }
+        const result = secretLookup(schema, attrs, null<*void>(), null<*void>())
+        secretSchemaRelease(schema)
+        closeSessions(attrs)
+        if isNull(result) return .Err(missingKey())
+        const key = nativeText(result)
+        secretRelease(result)
+        return .Ok(key)
+    }
+}
+
+fn storeProviderKey(provider String, password String) bool {
+    // SAFETY: the password and attributes live through the synchronous call.
+    unsafe {
+        const key = terminated(password)
+        if isNull(key) return false
+        const stored = writeProviderSecret(provider, key)
+        clearMemory(key, len(password))
+        freeText(key)
+        return stored
+    }
+}
+
+fn writeProviderSecret(provider String, key *const u8) bool {
+    // SAFETY: libsecret borrows the key and both owned records during the call.
+    unsafe {
+        const attrs = providerAttributes(provider)
+        if isNull(attrs) return false
+        const schema = providerSchema()
+        if isNull(schema) {
+            closeSessions(attrs)
+            return false
+        }
+        const stored = secretStore(
+            schema, attrs, cString("default"), cString("Sinty Agent key"),
+            key, null<*void>(), null<*void>()
+        ) != 0
+        secretSchemaRelease(schema)
+        closeSessions(attrs)
+        return stored
+    }
+}
+
+fn keyInput(provider String) i32 {
+    const data = linux.ReadSome(0, 4096) else {
+        return clientFatal("no key on standard input")
+    }
+    const size = data.Len() else {
+        return clientFatal("no key on standard input")
+    }
+    if size == 0 return clientFatal("no key on standard input")
+    const password = data.Text() else {
+        return clientFatal("the keyring refused the key")
+    }
+    if !storeProviderKey(provider, trimKey(password)) {
+        return clientFatal("the keyring refused the key")
+    }
+    0
+}
+
+fn trimKey(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && keySpace(value, start) { start += 1 }
+    while end > start && keySpace(value, end - 1) { end -= 1 }
+    const sliced = text.Slice(value, start, end) else { return "" }
+    sliced
+}
+
+fn keySpace(value String, at u64) bool {
+    const code = text.ByteAt(value, at) else { return false }
+    code == 32 || code == 10 || code == 13
+}

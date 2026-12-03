@@ -1,0 +1,193 @@
+package main
+
+import gojson
+import sinty.agent
+import std.collections
+import std.text
+import texts
+
+struct serviceList {
+    query String
+    system bool
+}
+
+struct servicePath {
+    path String
+    depth i32
+}
+
+struct serviceTree {
+    name String
+    current Option<servicePath>
+    pending own collections.List<servicePath>
+    objects texts.List
+    visits i32
+}
+
+fn startServiceInventory(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    args gojson.Decoder
+) Result<void, String> {
+    const system = argumentOrEmpty(args, "bus") == "system"
+    const bus = 1 if system else 2
+    match argumentText(args, "name") {
+        Some(name): startServiceTree(&state, request, verdict, args, bus, name)
+        None: startServiceNames(&state, request, verdict, args, bus, system)
+    }
+}
+
+fn startServiceNames(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    args gojson.Decoder,
+    bus i32,
+    system bool
+) Result<void, String> {
+    const target = desktopTarget {
+        name = "org.freedesktop.DBus"
+        path = "/org/freedesktop/DBus"
+        interfaceName = "org.freedesktop.DBus"
+    }
+    const slot = newBusCallSlot(typedCall {
+        target = target bus = bus method = "ListNames" milliseconds = 5000
+    }) else why { return .Err(why) }
+    // SAFETY: GVariant type literals stay valid throughout the call.
+    unsafe { (*slot).Signature = cString("(as)") }
+    queueBusCall(&state, bus, slot, request, verdict, .InventoryNames(
+        serviceList { query = argumentOrEmpty(args, "query") system = system }))
+    .Ok
+}
+
+fn startServiceTree(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    args gojson.Decoder,
+    bus i32,
+    name String
+) Result<void, String> {
+    const slot = newBusLookup() else why { return .Err(why) }
+    const path = match argumentText(args, "path") {
+        Some(chosen): chosen
+        None: "/"
+    }
+    var tree = serviceTree {
+        name = text.Copy(name) current = .None
+        pending = collections.NewList<servicePath>()
+        objects = texts.NewList() visits = 0
+    }
+    tree.pending.PushFront(servicePath { path = path depth = 0 })
+    queueBusCall(&state, bus, slot, request, verdict, .InventoryTree($tree))
+    .Ok
+}
+
+fn inventoryBusFailure(slot *BusCallSlot) bool {
+    // SAFETY: the completed lookup result is still owned by the queue.
+    unsafe { return (*slot).Ready == 2 }
+}
+
+fn inventoryBusReply(slot *BusCallSlot, kind desktopReply) agent.Outcome {
+    // SAFETY: the typed variant stays alive until after extraction.
+    unsafe {
+        if isNull((*slot).Reply) return agent.Failure("the bus did not answer")
+        return extractDesktopReply((*slot).Reply, kind)
+    }
+}
+
+fn inventoryNamesReply(
+    slot *BusCallSlot,
+    list serviceList,
+    cancelled bool
+) agent.Outcome {
+    if cancelled return agent.Failure("the inventory was cancelled")
+    if inventoryBusFailure(slot) {
+        return agent.Failure("that bus cannot be reached")
+    }
+    const names = inventoryBusReply(slot, .TextList)
+    serviceNamesReply(names, list.query, list.system)
+}
+
+fn advanceServiceTree(
+    &state controlService,
+    slot *BusCallSlot,
+    request toolPermission,
+    verdict String,
+    $work serviceTree,
+    cancelled bool
+) Option<agent.Outcome> {
+    if cancelled return .Some(agent.Failure("the inventory was cancelled"))
+    if inventoryBusFailure(slot) {
+        return .Some(agent.Failure("that bus cannot be reached"))
+    }
+    var tree = $work
+    const current = replace tree.current with .None
+    match current {
+        Some(node): {
+            acceptServiceNode(&tree, node, inventoryBusReply(slot, .Text))
+        }
+        None: {}
+    }
+    const next = nextServiceNode(&tree)
+    match next {
+        Some(node): sendServiceNode(&state, slot, request, verdict, $tree, node)
+        None: .Some(serviceTreeReply(tree.name, tree.objects))
+    }
+}
+
+fn acceptServiceNode(&tree serviceTree, node servicePath, reply agent.Outcome)
+void {
+    if reply.Failed return
+    const children = inspectServiceNode(node.path, reply.Text, &tree.objects)
+    if node.depth >= 6 return
+    var index = children.Len()
+    while index > 0 {
+        index -= 1
+        const path = serviceChildPath(node.path, children.At(index))
+        tree.pending.PushFront(servicePath {
+            path = path depth = node.depth + 1
+        })
+    }
+}
+
+fn nextServiceNode(&tree serviceTree) Option<servicePath> {
+    if tree.objects.Len() >= 40 || tree.visits >= 256 return .None
+    while true {
+        match tree.pending.PopFront() {
+            Some(node): {
+                if validServicePath(tree.name, node.path) { return .Some(node) }
+            }
+            None: { return .None }
+        }
+    }
+    .None
+}
+
+fn sendServiceNode(
+    &state controlService,
+    previous *BusCallSlot,
+    request toolPermission,
+    verdict String,
+    $work serviceTree,
+    node servicePath
+) Option<agent.Outcome> {
+    var tree = $work
+    const target = desktopTarget {
+        name = text.Copy(tree.name) path = text.Copy(node.path)
+        interfaceName = "org.freedesktop.DBus.Introspectable"
+    }
+    const next = newBusCallSlot(typedCall {
+        target = target bus = 0 method = "Introspect" milliseconds = 5000
+    }) else { return .Some(serviceTreeReply(tree.name, tree.objects)) }
+    // SAFETY: GVariant type literals stay valid throughout the call.
+    unsafe { (*next).Signature = cString("(s)") }
+    tree.visits += 1
+    tree.current = .Some(servicePath {
+        path = text.Copy(node.path) depth = node.depth
+    })
+    continueBusCall(previous, next)
+    enqueueBusCall(&state, next, request, verdict, .InventoryTree($tree))
+    .None
+}

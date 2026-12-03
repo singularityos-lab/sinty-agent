@@ -1,0 +1,120 @@
+package main
+
+import linux
+import sinty.agent
+import std.bytes
+import std.text
+
+struct frameBuffer {
+    pending own bytes.Builder
+}
+
+fn initialSession(process i32, guest bool, testTrust String) agentSession {
+    if guest {
+        return agentSession {
+            kind = .Guest tainted = false peer = "dsh" owner = "" device = ""
+        }
+    }
+    var kind peerKind = .Outsider
+    if agent.Trusted(process, testTrust) { kind = .Trusted }
+    agentSession {
+        kind = kind
+        tainted = false
+        peer = agent.ExeOf(process)
+        owner = ""
+        device = ""
+    }
+}
+
+fn acceptGrant(&session agentSession, value grant) void {
+    session.kind = .Trusted
+    session.owner = text.Copy(value.owner)
+    session.device = text.Copy(value.device)
+    if value.label != "" { session.peer = text.Copy(value.label) }
+    if value.device != "" { session.peer = text.Copy(value.device) }
+}
+
+fn sendReply(fd i32, document String) bool {
+    const data = bytes.FromText(document + "\n")
+    match linux.WriteAll(fd, data) {
+        Ok: true
+        Err(_): false
+    }
+}
+
+fn frameLimit() u64 {
+    16777216
+}
+
+fn serveFrames(fd i32, dispatch fn(String) Option<String>) void {
+    const made = bytes.NewBuilder(frameLimit()) else { return }
+    var buffer = frameBuffer { pending = made }
+    while true {
+        const chunk = linux.ReadSome(fd, 65536) else { return }
+        const count = chunk.Len() else { return }
+        if count == 0 return
+        const held = buffer.pending.Len() else { return }
+        if held + count > frameLimit() return
+        if !feedFrames(&buffer, fd, chunk, count, dispatch) return
+    }
+}
+
+fn feedFrames(
+    &buffer frameBuffer,
+    fd i32,
+    chunk bytes.Bytes,
+    length u64,
+    dispatch fn(String) Option<String>
+) bool {
+    var start u64 = 0
+    var offset u64 = 0
+    while offset < length {
+        const code = chunk.At(offset) else { return false }
+        if code == 10 {
+            if !appendFrame(&buffer.pending, chunk, start, offset) return false
+            if !finishFrame(&buffer, fd, dispatch) return false
+            start = offset + 1
+        }
+        offset += 1
+    }
+    appendFrame(&buffer.pending, chunk, start, length)
+}
+
+fn appendFrame(
+    &pending bytes.Builder,
+    chunk bytes.Bytes,
+    start u64,
+    end u64
+) bool {
+    if start == end return true
+    const part = chunk.Slice(start, end) else { return false }
+    match pending.Write(part) {
+        Ok: true
+        Err(_): false
+    }
+}
+
+fn finishFrame(
+    &buffer frameBuffer,
+    fd i32,
+    dispatch fn(String) Option<String>
+) bool {
+    const line = buffer.pending.Finish() else { return false }
+    const source = match line.Text() {
+        Ok(value): value
+        Err(_): "{"
+    }
+    match dispatch(source) {
+        Some(answer): {
+            if !sendReply(fd, answer) return false
+        }
+        None: {}
+    }
+    refillFrames(&buffer)
+}
+
+fn refillFrames(&buffer frameBuffer) bool {
+    const fresh = bytes.NewBuilder(frameLimit()) else { return false }
+    buffer.pending = fresh
+    true
+}

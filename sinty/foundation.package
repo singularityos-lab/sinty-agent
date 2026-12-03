@@ -1,0 +1,12 @@
+format foundation.package/v1
+name sinty.client
+version 1.0.0
+language 1
+fcs strict
+source src
+test_source tests
+dependency gojson 0.1.0 registry foundation
+dependency linux 0.1.48 registry foundation
+dependency sinty.agent 1.0.0 path ../core
+dependency sinty.relay 1.0.0 path ../relay
+dependency texts 0.1.12 registry foundation

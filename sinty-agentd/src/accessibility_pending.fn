@@ -1,0 +1,170 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+extern c fn newAccessibilityTask(
+    source *void,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) *void as g_task_new
+extern c fn accessibilityTaskData(
+    operation *void,
+    data *void,
+    release extern c fn(*void) void
+) void as g_task_set_task_data
+extern c fn runAccessibilityTask(
+    operation *void,
+    worker extern c fn(*void, *void, *void, *void) void
+) void as g_task_run_in_thread
+extern c fn accessibilityReturnOnCancel(operation *void, enabled i32) i32
+as g_task_set_return_on_cancel
+extern c fn returnAccessibilityValue(
+    operation *void,
+    value *void,
+    release extern c fn(*void) void
+) void as g_task_return_pointer
+extern c fn propagateAccessibilityValue(operation *void, &error GioFailure)
+*void as g_task_propagate_pointer
+extern c fn readAccessibilityBool(value *void) i32 as g_variant_get_boolean
+extern c fn retainAccessibilityTuple(value *void) *void as g_variant_ref_sink
+extern c fn nativeAccessibilityCancelled(cancel *void) i32
+as g_cancellable_is_cancelled
+
+/// Window geometry copied before the request leaves the Wayland thread.
+struct AccessibilityWindow {
+    /// Application PID used to match the AT-SPI registry entry.
+    Pid i32
+    /// Window horizontal origin in compositor coordinates.
+    X i32
+    /// Window vertical origin in compositor coordinates.
+    Y i32
+}
+
+fn accessibilityCancelled(cancel *void) bool {
+    // SAFETY: the worker borrows the cancellable held by GTask.
+    unsafe {
+        return !isNull(cancel) && nativeAccessibilityCancelled(cancel) != 0
+    }
+}
+
+fn startAccessibilityTree(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    args gojson.Decoder
+) Result<void, String> {
+    const window = requestedAccessibleWindow(&state.display, args) else why {
+        return .Err(why)
+    }
+    const slot = newBusLookup() else why { return .Err(why) }
+    const snapshot = AccessibilityWindow {
+        Pid = window.pid X = window.x Y = window.y
+    }
+    if !scheduleAccessibilityTree(slot, snapshot) {
+        releaseBusCall(slot)
+        return .Err("out of memory")
+    }
+    enqueueBusCall(&state, slot, request, verdict, .AccessibilityTree)
+    .Ok
+}
+
+fn scheduleAccessibilityTree(slot *BusCallSlot, snapshot AccessibilityWindow)
+bool {
+    // SAFETY: GTask takes the snapshot and the queue keeps the callback slot.
+    unsafe {
+        const input = pointerCast<*AccessibilityWindow>(
+            nativeAllocate(sizeOf<AccessibilityWindow>()))
+        if isNull(input) { return false }
+        *input = snapshot
+        const operation = newAccessibilityTask(null<*void>(), (*slot).Cancel,
+            onAccessibilityTree, slot)
+        if isNull(operation) {
+            nativeFree(input)
+            return false
+        }
+        accessibilityTaskData(operation, input, nativeFree)
+        discard accessibilityReturnOnCancel(operation, 0)
+        runAccessibilityTask(operation, readAccessibilityTree)
+        releaseFile(operation)
+        return true
+    }
+}
+
+extern c fn readAccessibilityTree(
+    operation *void,
+    _source *void,
+    data *void,
+    cancel *void
+) void as sinty_agentd_accessibility_tree {
+    // SAFETY: this worker owns the bus and reads only the copied window.
+    unsafe {
+        const input = pointerCast<*AccessibilityWindow>(data)
+        const origin = windowBounds {
+            x = (*input).X y = (*input).Y width = 0 height = 0
+        }
+        const result = readAccessibleWindow((*input).Pid, origin, cancel)
+        returnAccessibilityValue(operation, nativeOutcomeTuple(result),
+            releaseVariant)
+    }
+}
+
+fn readAccessibleWindow(pid i32, origin windowBounds, cancel *void)
+agent.Outcome {
+    // SAFETY: the worker keeps its bus until the traversal returns.
+    unsafe {
+        const bus = newAccessibilityConnection(cancel)
+        if isNull(bus) {
+            return agent.Failure("the accessibility bus is not available")
+        }
+        const connection = accessibilityConnection { bus = bus cancel = cancel }
+        const result = buildAccessibilityTree(connection, pid, origin)
+        releaseFile(bus)
+        return result
+    }
+}
+
+extern c fn onAccessibilityTree(_source *void, operation *void, data *void) void
+as sinty_agentd_accessibility_finished {
+    // SAFETY: GTask transfers the completed value to the live daemon slot.
+    unsafe {
+        const slot = pointerCast<*BusCallSlot>(data)
+        var failure = GioFailure { Error = null<*GioError>() }
+        (*slot).Reply = propagateAccessibilityValue(operation, &failure)
+        (*slot).Problem = pointerCast<*void>(failure.Error)
+        markBusReady(slot, 1)
+    }
+}
+
+fn nativeOutcomeTuple(outcome agent.Outcome) *void {
+    // SAFETY: the tuple owns the boolean and string variants.
+    unsafe {
+        var tuple = TextTuple {
+            First = variantBool(1 if outcome.Failed else 0)
+            Second = nativeVariant(outcome.Text) Third = null<*void>()
+        }
+        return retainAccessibilityTuple(makeTuple(&tuple, 2))
+    }
+}
+
+fn outcomeBusReply(
+    slot *BusCallSlot,
+    cancelled bool,
+    aborted String,
+    unavailable String
+) agent.Outcome {
+    if cancelled return agent.Failure(text.Copy(aborted))
+    // SAFETY: the tuple lives until the queue frees its slot.
+    unsafe {
+        const tuple = (*slot).Reply
+        if isNull(tuple) return agent.Failure(text.Copy(unavailable))
+        const flag = variantAt(tuple, 0)
+        const failed = readAccessibilityBool(flag) != 0
+        releaseVariant(flag)
+        const written = accessibleString(tuple, 1)
+        if failed { return agent.Failure(written) }
+        return agent.Done(written)
+    }
+}

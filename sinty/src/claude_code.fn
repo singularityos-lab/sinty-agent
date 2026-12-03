@@ -1,0 +1,131 @@
+package main
+
+import sinty.agent
+import std.text
+
+struct providerBridge {
+    program String
+    argument String
+}
+
+extern c fn variantAt(value *void, index usize) *void
+as g_variant_get_child_value
+extern c fn variantTextValue(value *void, size *void) *const u8
+as g_variant_get_string
+extern c fn variantType(signature *const u8) *void as g_variant_type_new
+extern c fn releaseVariantType(value *void) void as g_variant_type_free
+
+fn grantedToken() String {
+    // SAFETY: the environment value lives until nativeText copies it.
+    unsafe {
+        return nativeText(providerEnv(cString("SINTY_AGENT_TOKEN")))
+    }
+}
+
+fn daemonGuestBridge(token String) Result<providerBridge, String> {
+    startDaemon()
+    // SAFETY: GLib borrows all arguments and returns a typed reply reference.
+    unsafe {
+        const bus = sessionConnection(2, null<*void>(), null<*void>())
+        if isNull(bus) return .Err(daemonError())
+        const reply = openProviderBridge(bus, token)
+        releaseObject(bus)
+        if isNull(reply) return .Err(daemonError())
+        const socket = bridgeField(reply, 0)
+        const bridge = bridgeField(reply, 1)
+        releaseVariant(reply)
+        return .Ok(providerBridge { program = bridge argument = socket })
+    }
+}
+
+fn openProviderBridge(bus *void, token String) *void {
+    // SAFETY: args is null or a floating tuple, consumed by the bus call.
+    unsafe {
+        const replyType = variantType(cString("(ss)"))
+        var args = null<*void>()
+        var method = cString("OpenGuestBridge")
+        var wait = 125000
+        if token != "" {
+            const raw = terminated(token)
+            if isNull(raw) {
+                releaseVariantType(replyType)
+                return null<*void>()
+            }
+            var fields = ActivateArgs {
+                Name = variantString(raw)
+                Flags = null<*void>()
+            }
+            freeText(raw)
+            args = variantTuple(&fields, 1)
+            method = cString("OpenGrantedBridge")
+            wait = 5000
+        }
+        const reply = activationCall(
+            bus, cString("dev.sinty.Agent"), cString("/dev/sinty/Agent"),
+            cString("dev.sinty.Agent1"), method, args, replyType,
+            0, wait, null<*void>(), null<*void>()
+        )
+        releaseVariantType(replyType)
+        return reply
+    }
+}
+
+fn bridgeField(reply *void, index usize) String {
+    // SAFETY: each child is an owned string variant inside the typed reply.
+    unsafe {
+        const item = variantAt(reply, index)
+        const field = nativeText(variantTextValue(item, null<*void>()))
+        releaseVariant(item)
+        return field
+    }
+}
+
+fn bridgeForClaude(guest bool, token String) Result<providerBridge, String> {
+    if guest return daemonGuestBridge(token)
+    .Ok(providerBridge { program = "sinty-agent" argument = "mcp" })
+}
+
+fn claudeMcpConfig(bridge providerBridge, token String) String {
+    "{\"mcpServers\":{\"sinty\":{\"command\":" + agent.Quote(bridge.program) +
+        ",\"args\":[" + agent.Quote(bridge.argument) +
+        "],\"env\":{\"SINTY_AGENT_TOKEN\":" + agent.Quote(token) + "}}}}"
+}
+
+fn claudeArguments(
+    config providerConfig,
+    question String,
+    guest bool
+) Result<String, String> {
+    var words = "claude\0-p\0" + argumentWord(question) + "\0"
+    if config.tools {
+        const token = grantedToken()
+        const bridge = bridgeForClaude(guest, token) else problem {
+            return .Err(problem)
+        }
+        words += "--mcp-config\0" + claudeMcpConfig(bridge, token) + "\0"
+    }
+    words += "--strict-mcp-config\0--tools\0\0"
+    if config.tools {
+        words += "--allowedTools\0mcp__sinty\0--append-system-prompt\0" +
+            systemPrompt() + "\0"
+    }
+    if config.model != "" {
+        words += "--model\0" + argumentWord(config.model) + "\0"
+    }
+    .Ok(words)
+}
+
+fn claudeCode(config providerConfig, question String) Result<String, String> {
+    const guest = match providerLocationFor("claude") {
+        Host: false
+        Guest: true
+        Missing: { return .Err(missingProviderProgram()) }
+    }
+    const arguments = claudeArguments(config, question, guest) else problem {
+        return .Err(problem)
+    }
+    const program = providerProgram("claude", arguments, guest) else problem {
+        return .Err(problem)
+    }
+    spawnClaude(program)
+}

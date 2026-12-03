@@ -1,0 +1,267 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.text
+import texts
+
+struct accessibilityTree {
+    output own text.Builder
+    origin windowBounds
+    count u32
+}
+
+struct accessibleNode {
+    ref String
+    role String
+    name String
+    body String
+    bounds windowBounds
+    actions texts.List
+    depth u32
+}
+
+fn noAccessibleBounds() windowBounds {
+    windowBounds { x = 0 y = 0 width = 0 height = 0 }
+}
+
+fn accessibleCoordinate(origin i32, offset i32) i32 {
+    const total = i64.From(origin) + i64.From(offset)
+    const result = i32.From(total) else { return origin }
+    result
+}
+
+fn accessibleScreenBounds(
+    connection accessibilityConnection,
+    target desktopTarget,
+    origin windowBounds
+) windowBounds {
+    match accessibleExtents(connection, target) {
+        Some(found): {
+            return windowBounds {
+                x = accessibleCoordinate(origin.x, found.x)
+                y = accessibleCoordinate(origin.y, found.y)
+                width = found.width height = found.height
+            }
+        }
+        None: noAccessibleBounds()
+    }
+}
+
+fn accessibleInterfaces(
+    connection accessibilityConnection,
+    target desktopTarget
+)
+texts.List {
+    var values = texts.NewList()
+    // SAFETY: GetInterfaces returns a non-null array of strings on success.
+    unsafe {
+        const list = accessibleItems(connection, target, "GetInterfaces",
+            "(as)")
+        if isNull(list) return values
+        const count = variantCount(list)
+        var at usize = 0
+        while at < count {
+            const item = accessibleString(list, at)
+            values.Append($item)
+            at += 1
+        }
+        releaseVariant(list)
+        return values
+    }
+}
+
+fn accessibilityActions(
+    connection accessibilityConnection,
+    target desktopTarget
+)
+Result<texts.List, String> {
+    const actionTarget = withAccessibleInterface(
+        target, "org.a11y.atspi.Action")
+    var values = texts.NewList()
+    // SAFETY: GetActions returns a non-null array of triples on success.
+    unsafe {
+        const list = accessibleItems(
+            connection, actionTarget, "GetActions", "(a(sss))")
+        if isNull(list) return .Err("this element has no actions")
+        const count = variantCount(list)
+        var at usize = 0
+        while at < count {
+            const name = accessibleActionName(list, at)
+            values.Append($name)
+            at += 1
+        }
+        releaseVariant(list)
+        return .Ok(values)
+    }
+}
+
+fn accessibleNodeFor(
+    connection accessibilityConnection,
+    target desktopTarget,
+    origin windowBounds,
+    depth u32
+) accessibleNode {
+    const role = accessibleSimpleText(connection, target, "GetRoleName",
+        .Empty)
+    var node = accessibleNode {
+        ref = target.name + "|" + target.path
+        role = role name = accessibleName(connection, target)
+        body = "" bounds = noAccessibleBounds() actions = texts.NewList()
+        depth = depth
+    }
+    const interfaces = accessibleInterfaces(connection, target)
+    if interfaces.Find("org.a11y.atspi.Component") >= 0 {
+        node.bounds = accessibleScreenBounds(connection, target, origin)
+    }
+    if interfaces.Find("org.a11y.atspi.Text") >= 0 {
+        const textTarget = withAccessibleInterface(
+            target, "org.a11y.atspi.Text")
+        node.body = accessibleSimpleText(
+            connection, textTarget, "GetText", .TextRange)
+    }
+    if interfaces.Find("org.a11y.atspi.Action") >= 0 {
+        match accessibilityActions(connection, target) {
+            Ok(actions): { node.actions = actions }
+            Err(_): {}
+        }
+    }
+    node
+}
+
+fn writeAccessibleNode(&tree accessibilityTree, node accessibleNode) void {
+    if tree.count != 0 { putIntent(&tree.output, ",") }
+    putIntent(&tree.output, "{\"ref\":" + agent.Quote(node.ref) +
+        ",\"role\":" + agent.Quote(node.role) +
+        ",\"name\":" + agent.Quote(node.name))
+    if node.body != "" {
+        putIntent(&tree.output, ",\"text\":" + agent.Quote(node.body))
+    }
+    putIntent(&tree.output, ",\"x\":" + displayInteger(node.bounds.x) +
+        ",\"y\":" + displayInteger(node.bounds.y) +
+        ",\"width\":" + displayInteger(node.bounds.width) +
+        ",\"height\":" + displayInteger(node.bounds.height) + ",\"actions\":[")
+    var at = 0
+    while at < node.actions.Len() {
+        if at != 0 { putIntent(&tree.output, ",") }
+        putIntent(&tree.output, agent.Quote(node.actions.At(at)))
+        at += 1
+    }
+    putIntent(&tree.output, "],\"depth\":" + format.U32(node.depth) + "}")
+    tree.count += 1
+}
+
+fn describeAccessible(
+    connection accessibilityConnection,
+    target desktopTarget,
+    depth u32,
+    &tree accessibilityTree
+) void {
+    if tree.count >= 500 || depth > 24 ||
+        accessibilityCancelled(connection.cancel) { return }
+    const node = accessibleNodeFor(connection, target, tree.origin, depth)
+    writeAccessibleNode(&tree, node)
+    // SAFETY: only references in the typed child array are visited.
+    unsafe {
+        const list = accessibleItems(connection, target, "GetChildren",
+            "(a(so))")
+        if isNull(list) return
+        const count = variantCount(list)
+        var at usize = 0
+        while at < count && tree.count < 500 &&
+            !accessibilityCancelled(connection.cancel) {
+            const child = accessibleChild(list, at)
+            describeAccessible(connection, child, depth + 1, &tree)
+            at += 1
+        }
+        releaseVariant(list)
+    }
+}
+
+fn buildAccessibilityTree(
+    connection accessibilityConnection,
+    pid i32,
+    origin windowBounds
+) agent.Outcome {
+    const root = accessibleTarget(
+        "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root",
+        accessibleInterface())
+    var tree = accessibilityTree {
+        output = text.NewBuilder()
+        origin = origin
+        count = 0
+    }
+    putIntent(&tree.output, "[")
+    if !walkAccessibleApps(connection, root, pid, &tree) {
+        return agent.Failure("the accessibility registry does not answer")
+    }
+    if tree.count == 0 {
+        return agent.Failure("this window exposes no accessibility tree")
+    }
+    putIntent(&tree.output, "]")
+    const result = tree.output.Finish() else {
+        return agent.Failure("out of memory")
+    }
+    agent.Done(result)
+}
+
+fn walkAccessibleApps(
+    connection accessibilityConnection,
+    target desktopTarget,
+    pid i32,
+    &tree accessibilityTree
+) bool {
+    // SAFETY: the registry's GetChildren reply has an array of (so).
+    unsafe {
+        const list = accessibleItems(connection, target, "GetChildren",
+            "(a(so))")
+        if isNull(list) return false
+        const count = variantCount(list)
+        var at usize = 0
+        while at < count && tree.count < 500 &&
+            !accessibilityCancelled(connection.cancel) {
+            const app = accessibleChild(list, at)
+            if i64.From(accessiblePid(connection, app.name)) == i64.From(pid) {
+                describeAccessible(connection, app, 0, &tree)
+            }
+            at += 1
+        }
+        releaseVariant(list)
+        return true
+    }
+}
+
+fn accessibleWindow(&display waylandDesktop, id i64)
+Result<displayWindow, String> {
+    const connected = displayConnection(&display) else {
+        return .Err("no such window")
+    }
+    var link = connected
+    const result = windowWithAccessibility(&link, id)
+    display.link = .Some(link)
+    result
+}
+
+fn windowWithAccessibility(&link displayLink, id i64)
+Result<displayWindow, String> {
+    if !displaySync(&link) return .Err("no such window")
+    const object = windowObject(&link.windows, id)
+    if object == 0 return .Err("no such window")
+    const window = settledWindow(&link, object) else {
+        return .Err("no such window")
+    }
+    if window.pid <= 0 return .Err("no such window")
+    .Ok(window)
+}
+
+fn requestedAccessibleWindow(&display waylandDesktop, args gojson.Decoder)
+Result<displayWindow, String> {
+    const value = agent.Member(args, args.Root(), "window") else {
+        return .Err("missing window")
+    }
+    const id = agent.IntegerOf(args, value) else {
+        return .Err("missing window")
+    }
+    accessibleWindow(&display, id)
+}

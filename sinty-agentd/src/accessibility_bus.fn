@@ -1,0 +1,288 @@
+package main
+
+import std.text
+import texts
+
+extern c fn openAccessibilityBus(
+    address *const u8,
+    flags i32,
+    observer *void,
+    cancel *void,
+    &error GioFailure
+) *void as g_dbus_connection_new_for_address_sync
+extern c fn validAccessiblePath(path *const u8) i32
+as g_variant_is_object_path
+extern c fn readVariantInt(value *void) i32 as g_variant_get_int32
+extern c fn readVariantUint(value *void) u32 as g_variant_get_uint32
+extern c fn innerVariant(value *void) *void as g_variant_get_variant
+extern c fn hasVariantType(value *void, kind *const u8) i32
+as g_variant_is_of_type
+
+enum accessibilityArgs {
+    Empty
+    Text(String)
+    Property(String)
+    Int(i32)
+    Extents
+    TextRange
+}
+
+struct accessibilityConnection {
+    bus *void
+    cancel *void
+}
+
+fn newAccessibilityConnection(cancel *void) *void {
+    const target = desktopTarget {
+        name = "org.a11y.Bus" path = "/org/a11y/bus"
+        interfaceName = "org.a11y.Bus"
+    }
+    const result = callDesktopWithCancel(target, "GetAddress", .Empty,
+        "(s)", .Text, 3000, cancel)
+    // SAFETY: GIO borrows the address and owns any returned error.
+    unsafe {
+        if result.Failed return null<*void>()
+        var failure = GioFailure { Error = null<*GioError>() }
+        const address = daemonCString(result.Text)
+        if isNull(address) return null<*void>()
+        const connection = openAccessibilityBus(
+            address, 9, null<*void>(), cancel, &failure)
+        nativeFree(address)
+        if !isNull(failure.Error) { freeGioError(failure.Error) }
+        return connection
+    }
+}
+
+fn accessibleInterface() String { "org.a11y.atspi.Accessible" }
+
+fn accessibleTarget(
+    name String,
+    path String,
+    interfaceName String
+) desktopTarget {
+    desktopTarget {
+        name = text.Copy(name) path = text.Copy(path)
+        interfaceName = text.Copy(interfaceName)
+    }
+}
+
+fn withAccessibleInterface(target desktopTarget, interfaceName String)
+desktopTarget {
+    accessibleTarget(target.name, target.path, interfaceName)
+}
+
+fn accessibleArguments(args accessibilityArgs) *void {
+    // SAFETY: the tuple takes each floating reference.
+    unsafe {
+        var items = TextTuple {
+            First = null<*void>() Second = null<*void>() Third = null<*void>()
+        }
+        var count usize = 1
+        match args {
+            Empty: { return null<*void>() }
+            Text(value): { return oneTuple(value) }
+            Property(key): {
+                return twoTuple(desktopPair {
+                    first = accessibleInterface() second = text.Copy(key)
+                })
+            }
+            Int(value): { items.First = variantInt(value) }
+            Extents: { items.First = variantUint(1) }
+            TextRange: {
+                items.First = variantInt(0)
+                items.Second = variantInt(2000)
+                count = 2
+            }
+        }
+        return makeTuple(&items, count)
+    }
+}
+
+fn callAccessible(
+    connection accessibilityConnection,
+    target desktopTarget,
+    method String,
+    signature String,
+    args accessibilityArgs
+) *void {
+    // SAFETY: all arguments belong to the synchronous call.
+    unsafe {
+        const name = daemonCString(target.name)
+        const path = daemonCString(target.path)
+        const iface = daemonCString(target.interfaceName)
+        const member = daemonCString(method)
+        const expected = daemonCString(signature)
+        const parameters = accessibleArguments(args)
+        var failure = GioFailure { Error = null<*GioError>() }
+        const reply = desktopCall(connection.bus, name, path, iface, member,
+            parameters, expected, 0, 3000, connection.cancel, &failure)
+        nativeFree(name)
+        nativeFree(path)
+        nativeFree(iface)
+        nativeFree(member)
+        nativeFree(expected)
+        if !isNull(failure.Error) { freeGioError(failure.Error) }
+        return reply
+    }
+}
+
+fn accessibleString(reply *void, index usize) String {
+    // SAFETY: the caller checked the variant tuple's signature.
+    unsafe {
+        const item = variantAt(reply, index)
+        const value = nativeText(variantString(item, null<*void>()))
+        releaseVariant(item)
+        return value
+    }
+}
+
+fn accessibleRef(ref String) Result<desktopTarget, String> {
+    const bar = match text.Find(ref, "|") {
+        Some(found): found
+        None: { return .Err("bad ref") }
+    }
+    const name = texts.Slice(ref, 0, bar)
+    const path = texts.Slice(ref, bar + 1, text.ByteLen(ref))
+    if !validAccessibleRef(name, path) return .Err("bad ref")
+    .Ok(accessibleTarget(name, path, accessibleInterface()))
+}
+
+fn validAccessibleRef(name String, path String) bool {
+    if text.Contains(name, "\0") || text.Contains(path, "\0") return false
+    // SAFETY: the strings remain terminated until GLib returns.
+    unsafe {
+        const n = daemonCString(name)
+        const p = daemonCString(path)
+        const valid = uniqueBusName(n) != 0 && validAccessiblePath(p) != 0
+        nativeFree(n)
+        nativeFree(p)
+        return valid
+    }
+}
+
+fn accessiblePid(connection accessibilityConnection, name String) u32 {
+    const bus = desktopTarget {
+        name = "org.freedesktop.DBus" path = "/org/freedesktop/DBus"
+        interfaceName = "org.freedesktop.DBus"
+    }
+    // SAFETY: the D-Bus service has returned (u) if reply is non-null.
+    unsafe {
+        const reply = callAccessible(connection, bus,
+            "GetConnectionUnixProcessID", "(u)", .Text(text.Copy(name)))
+        if isNull(reply) return 0
+        const value = variantAt(reply, 0)
+        const pid = readVariantUint(value)
+        releaseVariant(value)
+        releaseVariant(reply)
+        return pid
+    }
+}
+
+fn accessibleSimpleText(
+    connection accessibilityConnection,
+    target desktopTarget,
+    method String,
+    args accessibilityArgs
+) String {
+    // SAFETY: the reply signature is (s).
+    unsafe {
+        const reply = callAccessible(connection, target, method, "(s)", args)
+        if isNull(reply) return ""
+        const value = accessibleString(reply, 0)
+        releaseVariant(reply)
+        return value
+    }
+}
+
+fn accessibleName(connection accessibilityConnection, target desktopTarget)
+String {
+    const properties = withAccessibleInterface(
+        target, "org.freedesktop.DBus.Properties")
+    // SAFETY: Get returns (v); the contained type is checked before use.
+    unsafe {
+        const reply = callAccessible(connection, properties, "Get", "(v)",
+            .Property("Name"))
+        if isNull(reply) return ""
+        const wrapped = variantAt(reply, 0)
+        const value = innerVariant(wrapped)
+        var name = ""
+        if hasVariantType(value, cString("s")) != 0 {
+            name = nativeText(variantString(value, null<*void>()))
+        }
+        releaseVariant(value)
+        releaseVariant(wrapped)
+        releaseVariant(reply)
+        return name
+    }
+}
+
+fn accessibleItems(
+    connection accessibilityConnection,
+    target desktopTarget,
+    method String,
+    signature String
+) *void {
+    // SAFETY: each list method returns a tuple with one array.
+    unsafe {
+        const reply = callAccessible(connection, target, method, signature,
+            .Empty)
+        if isNull(reply) return null<*void>()
+        const list = variantAt(reply, 0)
+        releaseVariant(reply)
+        return list
+    }
+}
+
+fn accessibleExtents(connection accessibilityConnection, target desktopTarget)
+Option<windowBounds> {
+    const component = withAccessibleInterface(
+        target, "org.a11y.atspi.Component")
+    // SAFETY: each item of the checked inner tuple is int32.
+    unsafe {
+        const reply = callAccessible(connection, component, "GetExtents",
+            "((iiii))", .Extents)
+        if isNull(reply) return .None
+        const tuple = variantAt(reply, 0)
+        const bounds = windowBounds {
+            x = accessibleInt(tuple, 0) y = accessibleInt(tuple, 1)
+            width = accessibleInt(tuple, 2) height = accessibleInt(tuple, 3)
+        }
+        releaseVariant(tuple)
+        releaseVariant(reply)
+        return .Some(bounds)
+    }
+}
+
+fn accessibleInt(tuple *void, at usize) i32 {
+    // SAFETY: the caller checked the tuple type and member index.
+    unsafe {
+        const value = variantAt(tuple, at)
+        const number = readVariantInt(value)
+        releaseVariant(value)
+        return number
+    }
+}
+
+fn accessibleChild(list *void, at usize) desktopTarget {
+    // SAFETY: each accessible child is specified as (so).
+    unsafe {
+        const item = variantAt(list, at)
+        const child = desktopTarget {
+            name = accessibleString(item, 0)
+            path = accessibleString(item, 1)
+            interfaceName = accessibleInterface()
+        }
+        releaseVariant(item)
+        return child
+    }
+}
+
+fn accessibleActionName(list *void, at usize) String {
+    // SAFETY: each action is specified as (sss).
+    unsafe {
+        const item = variantAt(list, at)
+        const verb = accessibleString(item, 0)
+        releaseVariant(item)
+        return verb
+    }
+}

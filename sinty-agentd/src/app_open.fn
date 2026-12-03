@@ -1,0 +1,282 @@
+package main
+
+import busservice
+import sinty.agent
+import std.collections
+import std.text
+
+extern c fn launchDesktopApp(
+    info *void,
+    files *void,
+    context *void,
+    &error GioFailure
+) i32 as g_app_info_launch
+
+struct appWindow {
+    request toolPermission
+    verdict String
+    app String
+    output Option<String>
+    before own collections.Queue<u32>
+    first u32
+    deadline i64
+}
+
+fn startAppWindow(
+    &state controlService,
+    request toolPermission,
+    verdict String
+) Result<void, agent.Outcome> {
+    const arguments = agent.ReadDocument(request.args) else {
+        return .Err(agent.Failure("invalid arguments"))
+    }
+    const app = requiredText(arguments, "app") else why {
+        return .Err(agent.Failure(why))
+    }
+    var before = collections.NewQueue<u32>()
+    const started = launchAndRemember(&state.display, app, &before)
+    if started.Failed return .Err(started)
+    const first = firstWindowID(&before)
+    const wait i64 = 8000000 if first == 0 else 1500000
+    if state.appWindows.IsEmpty() { state.nextAppPoll = 0 }
+    state.appWindows.Enqueue(appWindow {
+        request = copyToolPermission(request)
+        verdict = text.Copy(verdict)
+        app = app
+        output = argumentText(arguments, "output")
+        before = before
+        first = first
+        deadline = controlClock() + wait
+    })
+    .Ok()
+}
+
+fn launchAndRemember(
+    &display waylandDesktop,
+    app String,
+    &before collections.Queue<u32>
+) agent.Outcome {
+    // SAFETY: GIO borrows the desktop info only during the launch call.
+    unsafe {
+        const file = daemonCString(app + ".desktop")
+        if isNull(file) return agent.Failure("out of memory")
+        const info = desktopInfo(file)
+        nativeFree(file)
+        if isNull(info) return agent.Failure("application not found")
+        rememberAppWindows(&display, app, &before)
+        var failure = GioFailure { Error = null<*GioError>() }
+        const launched = launchDesktopApp(
+            info, null<*void>(), null<*void>(), &failure)
+        releaseFile(info)
+        if launched == 0 return gioProblem(failure, "launch failed")
+        return agent.Done("launched")
+    }
+}
+
+fn rememberAppWindows(
+    &display waylandDesktop,
+    app String,
+    &known collections.Queue<u32>
+) void {
+    const connected = displayConnection(&display) else { return }
+    var link = connected
+    if displaySync(&link) {
+        collectAppWindows(&link.windows, app, &known)
+    }
+    display.link = .Some(link)
+}
+
+fn collectAppWindows(
+    &windows collections.Queue<displayWindow>,
+    app String,
+    &known collections.Queue<u32>
+) void {
+    var count = windows.Len()
+    while count > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if window.app == app { known.Enqueue(window.id) }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn firstWindowID(&ids collections.Queue<u32>) u32 {
+    const count = ids.Len()
+    var first u32 = 0
+    var index = 0
+    while index < count {
+        match ids.Dequeue() {
+            Some(id): {
+                if index == 0 { first = id }
+                ids.Enqueue(id)
+            }
+            None: { break }
+        }
+        index += 1
+    }
+    first
+}
+
+fn knownWindowID(&known collections.Queue<u32>, id u32) bool {
+    var count = known.Len()
+    var found = false
+    while count > 0 {
+        match known.Dequeue() {
+            Some(old): {
+                if old == id { found = true }
+                known.Enqueue(old)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    found
+}
+
+fn newAppWindow(
+    &windows collections.Queue<displayWindow>,
+    &pending appWindow
+) u32 {
+    var count = windows.Len()
+    var id u32 = 0
+    while count > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if id == 0 && window.app == pending.app &&
+                    !knownWindowID(&pending.before, window.id) {
+                    id = window.id
+                }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    id
+}
+
+fn nextDaemonWake(state controlService, queue approvalQueue) i64 {
+    const clipboard = nextTimeout(clipboardReadTimeout(state),
+        clipboardWriteTimeout(state))
+    const approvals = nextTimeout(approvalTimeout(queue), clipboard)
+    const background = nextTimeout(approvals, backgroundWake(state.work))
+    const approval = if state.busCalls.IsEmpty() && state.webCalls.IsEmpty() {
+        background
+    } else {
+        nextTimeout(background, 10)
+    }
+    if state.appWindows.IsEmpty() return approval
+    const left = state.nextAppPoll - controlClock()
+    const poll = (left + 999) / 1000 if left > 0 else 0
+    nextTimeout(approval, poll)
+}
+
+fn nextTimeout(current i64, other i64) i64 {
+    if current < 0 return other
+    if other < 0 || current < other return current
+    other
+}
+
+fn serviceAppWindows(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue
+) void {
+    const now = controlClock()
+    if state.appWindows.IsEmpty() || now < state.nextAppPoll return
+    state.nextAppPoll = now + 100000
+    var count = state.appWindows.Len()
+    while count > 0 {
+        match state.appWindows.Dequeue() {
+            Some(pending): {
+                advanceAppWindow(&bus, &state, &peers, &queue, $pending)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn advanceAppWindow(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $pending appWindow
+) void {
+    var app = pending
+    if !approvalPeerPresent(&peers, app.request) return
+    const stopped = state.control.stopped
+    const ready = pollAppWindow(&state.display, &app, stopped)
+    match ready {
+        Some(outcome): {
+            const request = copyToolPermission(app.request)
+            const reply = completeTool(&bus, &state, request.name,
+                request.args, app.verdict, request.owner, justTool(outcome))
+            finishDeferredTool(&bus, &state, &peers, &queue, request, reply)
+        }
+        None: {
+            state.appWindows.Enqueue($app)
+        }
+    }
+}
+
+fn pollAppWindow(&display waylandDesktop, &pending appWindow, stopped bool)
+Option<agent.Outcome> {
+    if stopped {
+        return .Some(agent.Failure("refused by the current mode"))
+    }
+    const opened = displayConnection(&display) else {
+        return appWindowAbsent(pending.deadline, pending.first)
+    }
+    var link = opened
+    const result = appWindowStep(&link, &pending)
+    display.link = .Some(link)
+    result
+}
+
+fn appWindowStep(&link displayLink, &pending appWindow) Option<agent.Outcome> {
+    if !pollDisplayEvents(&link) {
+        return appWindowAbsent(pending.deadline, pending.first)
+    }
+    var id = newAppWindow(&link.windows, &pending)
+    if id == 0 {
+        if controlClock() < pending.deadline return .None
+        if pending.first == 0 return .Some(noAppWindow())
+        id = pending.first
+    }
+    const object = windowObject(&link.windows, i64.From(id))
+    if object == 0 return .Some(agent.Failure("no such window"))
+    .Some(placeAppWindow(&link, object, pending.output))
+}
+
+fn appWindowAbsent(deadline i64, first u32) Option<agent.Outcome> {
+    if controlClock() < deadline return .None
+    if first != 0 {
+        return .Some(agent.Failure("the compositor cannot be reached"))
+    }
+    .Some(noAppWindow())
+}
+
+fn noAppWindow() agent.Outcome {
+    agent.Done("launched, but no window of this application has appeared " +
+        "yet; check with windows_list before saying it is open")
+}
+
+fn placeAppWindow(&link displayLink, object u32, output Option<String>)
+agent.Outcome {
+    const placed = match output {
+        Some(name): moveDisplayWindow(&link, object, name)
+        None: {
+            discard simpleWindowAction(&link, object, "focus")
+            settledWindow(&link, object)
+        }
+    }
+    const window = placed else why { return agent.Failure(why) }
+    windowActionOutcome(window)
+}

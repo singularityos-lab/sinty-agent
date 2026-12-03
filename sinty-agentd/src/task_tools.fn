@@ -1,0 +1,193 @@
+package main
+
+import gojson
+import std.fs
+import sinty.agent
+import std.text
+import texts
+
+fn taskTool(name String) bool {
+    name == "tasks_list" || name == "task_save" || name == "task_delete"
+}
+
+fn runTaskTool(state controlService, name String, args gojson.Decoder)
+agent.Outcome {
+    const directory = taskDirectory()
+    const path = directory + "/tasks.json"
+    if name == "tasks_list" {
+        return listTasks(path, state.directory, state.control.background)
+    }
+    if name == "task_delete" { return deleteTask(path, args) }
+    saveTask(directory, path, state.control.background, args)
+}
+
+fn listTasks(path String, state String, background bool) agent.Outcome {
+    const enabled = "true" if background else "false"
+    const list = readWorkFile(path, "[]")
+    const runs = readWorkFile(state + "/tasks-state.json", "{}")
+    const rendered = tasksWithRuns(list, runs)
+    agent.Done("{\"background\":" + enabled + ",\"tasks\":" + rendered + "}")
+}
+
+fn tasksWithRuns(list String, runs String) String {
+    const tasks = agent.ReadDocument(list) else { return "[]" }
+    if !agent.IsList(tasks, tasks.Root()) return "[]"
+    const latest = agent.ReadDocument(runs) else {
+        return compactAppValue(tasks, tasks.Root())
+    }
+    var out = texts.NewList()
+    var items = tasks.Items(tasks.Root())
+    while items.Next(tasks) {
+        const item = itemWithRun(tasks, items.Value, latest)
+        out.Append($item)
+    }
+    workList(out)
+}
+
+fn taskItemId(tasks gojson.Decoder, value gojson.Value) String {
+    const field = agent.Member(tasks, value, "id") else { return "" }
+    const id = agent.TextOf(tasks, field) else { return "" }
+    id
+}
+
+fn itemWithRun(
+    tasks gojson.Decoder,
+    value gojson.Value,
+    latest gojson.Decoder
+) String {
+    const token = agent.Member(tasks, value, "id") else {
+        return compactAppValue(tasks, value)
+    }
+    const id = agent.TextOf(tasks, token) else {
+        return compactAppValue(tasks, value)
+    }
+    const run = agent.Member(latest, latest.Root(), id) else {
+        return compactAppValue(tasks, value)
+    }
+    const written = compactAppValue(latest, run)
+    var fields = tasks.Members(value)
+    var out = "{"
+    var first = true
+    var added = false
+    while fields.Next(tasks) {
+        if !first { out += "," }
+        first = false
+        out += agent.Quote(fields.Key) + ":"
+        if fields.Key == "last_run" {
+            out += text.Copy(written)
+            added = true
+        } else {
+            out += compactAppValue(tasks, fields.Value)
+        }
+    }
+    if !added { out += ",\"last_run\":" + written }
+    out + "}"
+}
+
+fn invalidTask() agent.Outcome {
+    agent.Failure("a task needs id (letters, digits, - and _), prompt and " +
+        "one of every_minutes (5 or more), at (HH:MM) or event (login, " +
+        "files:PATH)")
+}
+
+fn saveTask(
+    directory String,
+    path String,
+    background bool,
+    args gojson.Decoder
+) agent.Outcome {
+    const written = workArgument(args, "task") else why {
+        return agent.Failure(why)
+    }
+    const input = agent.ReadDocument(written) else {
+        return agent.Failure("missing task")
+    }
+    const job = agent.ParseTask(input, input.Root()) else {
+        return invalidTask()
+    }
+    const replacement = compactAppValue(input, input.Root())
+    const raw = readWorkFile(path, "[]")
+    const items = replaceTask(raw, job.Id, replacement)
+    if !daemonDirectory(directory) || !writeWorkList(path, items) {
+        return agent.Failure("cannot write the task list")
+    }
+    var tasks = agent.ParseAll(readWorkFile(path, "[]"))
+    while true {
+        match tasks.Dequeue() {
+            Some(row): {
+                if row.Id == job.Id {
+                    var note = ""
+                    if !background {
+                        note = "; work in the background is off in " +
+                            "Settings, so it runs only once the user " +
+                            "turns it on"
+                    }
+                    return agent.Done("saved task " + job.Id +
+                        ", read back from the task list" + note)
+                }
+            }
+            None: { break }
+        }
+    }
+    agent.Failure("NOT DONE: the task is not in the list after saving")
+}
+
+fn replaceTask(raw String, id String, replacement String) texts.List {
+    var result = texts.NewList()
+    var replaced = false
+    const list = agent.ReadDocument(raw) else {
+        result.Append(text.Copy(replacement))
+        return result
+    }
+    if agent.IsList(list, list.Root()) {
+        var items = list.Items(list.Root())
+        while items.Next(list) {
+            if taskItemId(list, items.Value) == id {
+                result.Append(text.Copy(replacement))
+                replaced = true
+            } else {
+                result.Append(compactAppValue(list, items.Value))
+            }
+        }
+    }
+    if !replaced { result.Append(text.Copy(replacement)) }
+    result
+}
+
+fn deleteTask(path String, args gojson.Decoder) agent.Outcome {
+    const id = requiredText(args, "id") else why {
+        return agent.Failure(why)
+    }
+    const raw = fs.ReadTextSync(path, 18446744073709551615) else {
+        return agent.Failure("no such task")
+    }
+    const list = agent.ReadDocument(raw) else {
+        return agent.Failure("broken task list")
+    }
+    if !agent.IsList(list, list.Root()) return agent.Failure("broken task list")
+    var out = texts.NewList()
+    var items = list.Items(list.Root())
+    var found = false
+    while items.Next(list) {
+        const token = agent.Member(list, items.Value, "id")
+        const matches = match token {
+            Ok(field): matchesTaskId(list, field, id)
+            Err(_): false
+        }
+        if matches {
+            found = true
+        } else {
+            out.Append(compactAppValue(list, items.Value))
+        }
+    }
+    if !found return agent.Failure("no such task")
+    if !writeWorkList(path, out) {
+        return agent.Failure("cannot write the task list")
+    }
+    agent.Done("deleted task " + id)
+}
+
+fn matchesTaskId(list gojson.Decoder, field gojson.Value, id String) bool {
+    const shown = agent.TextOf(list, field) else { return false }
+    shown == id
+}

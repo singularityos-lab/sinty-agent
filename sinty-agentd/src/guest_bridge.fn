@@ -1,0 +1,179 @@
+package main
+
+import busservice
+import dbus
+import linux
+import sinty.agent
+import std.env
+
+extern c fn homeDirectory() *const u8 as g_get_home_dir
+extern c fn bridgeFile(path *const u8) *void as g_file_new_for_path
+extern c fn releaseFile(file *void) void as g_object_unref
+extern c fn copyBridgeFile(
+    source *void,
+    target *void,
+    options i32,
+    cancel *void,
+    progress *void,
+    context *void,
+    errorOut *void
+) i32 as g_file_copy
+
+struct guestBridge {
+    listener i32
+}
+
+fn newGuestBridge() guestBridge {
+    guestBridge {
+        listener = -1
+    }
+}
+
+fn guestDirectory() String {
+    // SAFETY: GLib owns the NUL-terminated home directory string.
+    unsafe { return nativeText(homeDirectory()) + "/artifacts/.sinty-agent" }
+}
+
+fn bridgeSource() String {
+    const standard = "/usr/libexec/sinty-agent-bridge"
+    const configured = env.Get("SINTY_AGENT_BRIDGE")
+    else { return standard }
+    match configured {
+        Some(file): file
+        None: standard
+    }
+}
+
+fn bridgeHandle(path String) *void {
+    // SAFETY: g_file_new_for_path copies its argument before returning.
+    unsafe {
+        const name = daemonCString(path)
+        if isNull(name) return null<*void>()
+        const file = bridgeFile(name)
+        nativeFree(name)
+        return file
+    }
+}
+
+fn refreshGuestHelper(helper String) void {
+    // SAFETY: both GFiles stay alive through the synchronous copy.
+    unsafe {
+        const source = bridgeHandle(bridgeSource())
+        if isNull(source) return
+        const target = bridgeHandle(helper)
+        if !isNull(target) {
+            discard copyBridgeFile(source, target, 1, null<*void>(),
+                null<*void>(), null<*void>(), null<*void>())
+            releaseFile(target)
+        }
+        releaseFile(source)
+    }
+    // A copy failure can leave an existing helper in place.
+    discard linux.ChangeMode(helper, 448)
+}
+
+fn openGuestBridge(
+    &bus busservice.Bus,
+    &bridge guestBridge,
+    call dbus.Message
+) own dbus.Message {
+    const directory = guestDirectory()
+    if !daemonDirectory(directory) {
+        return busservice.Failed(call, "no folder shared with dsh")
+    }
+    const socket = directory + "/mcp.sock"
+    const helper = directory + "/bridge"
+    refreshGuestHelper(helper)
+    if bridge.listener < 0 {
+        const fd = openListener(socket) else problem {
+            return busservice.Failed(call, problem)
+        }
+        if !bus.Watch(fd, 18) {
+            linux.CloseDescriptor(fd)
+            return busservice.Failed(call, "cannot start the listener")
+        }
+        bridge.listener = fd
+    }
+
+    var reply = dbus.NewReturn(call)
+    const created = dbus.NewEncoder()
+    match created {
+        None: busservice.Failed(call, "out of memory")
+        Some(encoder): {
+            var body = encoder
+            body.String(socket)
+            body.String(helper)
+            if !reply.SetArguments("ss", $body) {
+                return busservice.Failed(call, "cannot encode bridge paths")
+            }
+            return reply
+        }
+    }
+}
+
+fn guestRequest(
+    &bus busservice.Bus,
+    &state controlService,
+    &bridge guestBridge,
+    &queue approvalQueue,
+    $call own dbus.Message,
+    testTrust String
+) void {
+    const pid = busPID(&bus, call.Sender)
+    const trusted = agent.Trusted(pid, testTrust)
+    if call.Member == "OpenGrantedBridge" {
+        const token = busText(call) else {
+            bus.Answer(call, busservice.InvalidArguments(call))
+            return
+        }
+        const redeemed = redeemGrant(
+            state.grants, controlClock(), "token " + token
+        )
+        match redeemed {
+            Some(_): { replyOpenBridge(&bus, &bridge, call) }
+            None: {
+                if trusted {
+                    replyOpenBridge(&bus, &bridge, call)
+                } else {
+                    bus.Answer(call,
+                        busservice.Denied(call, "the token is not valid"))
+                }
+            }
+        }
+        return
+    }
+    if call.Signature != "" {
+        bus.Answer(call, busservice.InvalidArguments(call))
+        return
+    }
+    if trusted {
+        replyOpenBridge(&bus, &bridge, call)
+        return
+    }
+    queue.waiting.Enqueue(.Guest($call))
+}
+
+fn replyOpenBridge(
+    &bus busservice.Bus,
+    &bridge guestBridge,
+    call dbus.Message
+) void {
+    const reply = openGuestBridge(&bus, &bridge, call)
+    bus.Answer(call, $reply)
+}
+
+fn answerGuestRequest(
+    &bus busservice.Bus,
+    &bridge guestBridge,
+    call dbus.Message,
+    answer permission
+) void {
+    match answer {
+        Allow: { replyOpenBridge(&bus, &bridge, call) }
+        Session: { replyOpenBridge(&bus, &bridge, call) }
+        _: {
+            bus.Answer(call,
+                busservice.Denied(call, "the user did not allow this"))
+        }
+    }
+}

@@ -1,0 +1,93 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.text
+import texts
+
+fn taskRuns(directory String) String {
+    directory + "/tasks-state.json"
+}
+
+fn readRunTime(runs gojson.Decoder, id String) i64 {
+    const row = agent.Member(runs, runs.Root(), id) else { return 0 }
+    const value = goalInteger(runs, row, "time") else { return 0 }
+    value
+}
+
+fn writeTaskResult(directory String, id String, result backgroundExit) void {
+    const path = taskRuns(directory)
+    const raw = readWorkFile(path, "{}")
+    const ok = "true" if result.ok else "false"
+    const entry = "{\"time\":" + format.I64(goalNow()) + ",\"ok\":" + ok +
+        ",\"said\":" + agent.Quote(shortGoalText(result.output, 2000)) + "}"
+    discard writeWorkFile(path, mergeTaskResult(raw, id, entry))
+}
+
+fn mergeTaskResult(raw String, id String, entry String) String {
+    const runs = agent.ReadDocument(raw) else {
+        return "{" + agent.Quote(id) + ":" + entry + "}"
+    }
+    var out = "{"
+    var updated = false
+    var first = true
+    if agent.IsObject(runs, runs.Root()) {
+        var fields = runs.Members(runs.Root())
+        while fields.Next(runs) {
+            if !first { out += "," }
+            first = false
+            out += agent.Quote(fields.Key) + ":"
+            if fields.Key == id {
+                out += text.Copy(entry)
+                updated = true
+            } else {
+                out += compactAppValue(runs, fields.Value)
+            }
+        }
+    }
+    if !updated {
+        if !first { out += "," }
+        out += agent.Quote(id) + ":" + entry
+    }
+    out + "}"
+}
+
+fn finishBackgroundGoal(directory String, id String, result backgroundExit)
+void {
+    const path = goalStore(directory)
+    var goals = loadGoals(path)
+    var items = texts.NewList()
+    var found = false
+    while true {
+        match goals.Dequeue() {
+            Some(row): {
+                var goal = row
+                if !found && goal.id == id {
+                    found = true
+                    updateGoalTurn(&goal, result)
+                }
+                items.Append(goalJson(goal, goal.notes.Len()))
+            }
+            None: { break }
+        }
+    }
+    if found { discard writeWorkList(path, items) }
+}
+
+fn updateGoalTurn(&goal goalRecord, result backgroundExit) void {
+    goal.lastEnd = goalNow()
+    goal.lastSaid = shortGoalText(result.output, 1500)
+    if result.ok {
+        goal.failures = 0
+    } else {
+        if result.counts && goal.failures < 9223372036854775807 {
+            goal.failures += 1
+        }
+    }
+    if goal.failures < 12 || goal.status != "active" return
+    goal.status = "paused"
+    goal.result = "paused after " + format.I64(goal.failures) +
+        " turns in a row that failed; the last said: " + goal.lastSaid
+    announceGoal(goal, "Paused")
+}

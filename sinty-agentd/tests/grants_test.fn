@@ -1,0 +1,69 @@
+package main
+import std.text
+
+
+fn tokenOrFail(token Result<String, String>) String {
+    match token {
+        Ok(value): text.Copy(value)
+        Err(_): panic("test needs random bytes")
+    }
+}
+
+fn liveGrant(value Option<grant>) grant {
+    match value {
+        Some(live): copyGrant(live)
+        None: panic("grant was not accepted")
+    }
+}
+
+fn rejected(value Option<grant>) bool {
+    match value {
+        None: true
+        _: false
+    }
+}
+
+test "a granted token keeps the requester and remote device" {
+    var table = newGrants()
+    const token = tokenOrFail(issueGrant(&table, 100, ":1.42", "Pixel"))
+    expect(len(token) == 32)
+    const line = "token " + token + " \r"
+    const granted = liveGrant(redeemGrant(table, 100, line))
+    expect(granted.owner == ":1.42")
+    expect(granted.device == "Pixel")
+    labelGrant(&table, token, "Desktop job")
+    const labeled = liveGrant(redeemGrant(table, 100, line))
+    expect(labeled.label == "Desktop job")
+    expect(rejected(redeemGrant(table, 100, token)))
+    expect(rejected(redeemGrant(table, 100, "token short")))
+    expect(rejected(redeemGrant(table, 100, "token " + token + "0")))
+}
+
+test "a grant expires after fifteen minutes and can be reused before then" {
+    var table = newGrants()
+    const token = tokenOrFail(issueGrant(&table, 0, ":1.7", ""))
+    const line = "token " + token
+    expect(!rejected(redeemGrant(table, 0, line)))
+    expect(!rejected(redeemGrant(table, 900000000, line)))
+    expect(rejected(redeemGrant(table, 900000001, line)))
+}
+
+test "full grant storage evicts the earliest live expiry" {
+    var table = newGrants()
+    const first = tokenOrFail(issueGrant(&table, 0, ":1.1", ""))
+    const second = tokenOrFail(issueGrant(&table, 1, ":1.2", ""))
+    var index i64 = 2
+    while index <= 16 {
+        discard tokenOrFail(issueGrant(&table, index, "", ""))
+        index += 1
+    }
+    expect(rejected(redeemGrant(table, 16, "token " + first)))
+    expect(!rejected(redeemGrant(table, 16, "token " + second)))
+}
+
+test "a token changed in either end is no longer equal" {
+    const original = "0123456789abcdef0123456789abcdef"
+    expect(tokenMatches(original, original))
+    expect(!tokenMatches("1123456789abcdef0123456789abcdef", original))
+    expect(!tokenMatches("0123456789abcdef0123456789abcde0", original))
+}

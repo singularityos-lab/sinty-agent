@@ -1,0 +1,217 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.collections
+import std.env
+import std.format
+import std.text
+import texts
+
+struct guidePage {
+    id String
+    path String
+}
+
+fn guideTool(name String) bool { name == "docs_search" || name == "docs_read" }
+
+fn runGuideTool(name String, args gojson.Decoder) agent.Outcome {
+    if name == "docs_read" return readGuidePage(args)
+    searchGuide(args)
+}
+
+fn guideDirectories() texts.List {
+    var dirs = texts.NewList()
+    match env.Get("SINTY_AGENT_DOCS") {
+        Ok(configured): {
+            match configured {
+                Some(path): { dirs.Append($path) }
+                None: {}
+            }
+        }
+        Err(_): {}
+    }
+    // SAFETY: GLib owns the zero-terminated vector of directory names.
+    unsafe {
+        const system = systemDataDirectories()
+        if isNull(system) return dirs
+        var index usize = 0
+        while !isNull(*(system + index)) {
+            dirs.Append(nativeText(*(system + index)) + "/sinty-agent/docs")
+            index += 1
+        }
+    }
+    dirs
+}
+
+fn scanGuide(
+    &pages collections.Queue<guidePage>,
+    root linux.Root,
+    relative String,
+    depth i32
+) void {
+    if depth > 64 return
+    const fd = root.Open(relative, linux.DirectoryFlag() |
+        linux.NoFollowFlag(), 0) else { return }
+    // SAFETY: the proc alias stays pinned while fd holds the directory.
+    unsafe {
+        const path = daemonCString("/proc/self/fd/" + format.I32(fd))
+        if !isNull(path) {
+            const stream = openDescriptorDirectory(path, 0, null<*void>())
+            nativeFree(path)
+            if !isNull(stream) {
+                scanGuideDirectory(&pages, root, relative, depth, stream)
+                closeDescriptorDirectory(stream)
+            }
+        }
+    }
+    linux.CloseDescriptor(fd)
+}
+
+fn scanGuideDirectory(
+    &pages collections.Queue<guidePage>,
+    root linux.Root,
+    relative String,
+    depth i32,
+    stream *void
+) void {
+    // SAFETY: stream comes from a live g_dir_open handle.
+    unsafe {
+        while true {
+            const raw = nextDescriptorName(stream)
+            if isNull(raw) break
+            const name = nativeText(raw)
+            if name == "" continue
+            const full = searchChild(relative, name)
+            const item = root.Status(full) else { continue }
+            if item.IsDirectory() {
+                scanGuide(&pages, root, full, depth + 1)
+                continue
+            }
+            if item.IsRegular() { addGuidePage(&pages, full) }
+        }
+    }
+}
+
+fn addGuidePage(&pages collections.Queue<guidePage>, full String) void {
+    const size = text.ByteLen(full)
+    var id = ""
+    if text.EndsWith(full, ".md") {
+        id = texts.Slice(full, 0, size - 3)
+    }
+    if text.EndsWith(full, ".mdx") {
+        id = texts.Slice(full, 0, size - 4)
+    }
+    if id == "" return
+    if text.EndsWith(id, "/index") {
+        id = texts.Slice(id, 0, text.ByteLen(id) - 6)
+    }
+    pages.Enqueue(guidePage { id = id path = text.Copy(full) })
+}
+
+fn readGuidePage(args gojson.Decoder) agent.Outcome {
+    const key = requiredText(args, "page") else why {
+        return agent.Failure(why)
+    }
+    const wanted = withoutGuidePrefix(trimGuide(key, "/ "))
+    if text.Contains(wanted, "..") return agent.Failure("no such page")
+    guideFromDisk(wanted, texts.NewList(), true)
+}
+
+fn searchGuide(args gojson.Decoder) agent.Outcome {
+    const query = requiredText(args, "query") else why {
+        return agent.Failure(why)
+    }
+    var normalized = texts.Lower(query)
+    normalized = texts.Replace(normalized, "\t", " ")
+    normalized = texts.Replace(normalized, ",", " ")
+    normalized = texts.Replace(normalized, ".", " ")
+    normalized = texts.Replace(normalized, "?", " ")
+    normalized = texts.Replace(normalized, "!", " ")
+    normalized = texts.Replace(normalized, "'", " ")
+    normalized = texts.Replace(normalized, "\"", " ")
+    guideFromDisk("", texts.Split(normalized, 32), false)
+}
+
+fn guideFromDisk(id String, query texts.List, read bool) agent.Outcome {
+    const roots = guideDirectories()
+    var index = 0
+    while index < roots.Len() {
+        const dir = roots.At(index)
+        index += 1
+        const root = linux.OpenRoot(dir) else { continue }
+        var pages = collections.NewQueue<guidePage>()
+        scanGuide(&pages, root, ".", 0)
+        if pages.IsEmpty() {
+            root.Close()
+            continue
+        }
+        const result = runGuideOnRoot(&pages, root, id, query, read)
+        root.Close()
+        return result
+    }
+    if read return missingGuidePage()
+    agent.Failure("the user guide is not installed on this computer")
+}
+
+fn runGuideOnRoot(
+    &pages collections.Queue<guidePage>,
+    root linux.Root,
+    id String,
+    query texts.List,
+    read bool
+) agent.Outcome {
+    if !read return scoreGuidePages(&pages, root, query)
+    while true {
+        match pages.Dequeue() {
+            Some(page): {
+                if page.id == id || withoutGuidePrefix(page.id) == id {
+                    const front = guideFront(readGuideText(root, page.path))
+                    return agent.Done(guideRecord(page.id, front) +
+                        ",\"text\":" + agent.Quote(shortGoalText(front.body,
+                                60000)) + "}")
+                }
+            }
+            None: { break }
+        }
+    }
+    missingGuidePage()
+}
+
+fn missingGuidePage() agent.Outcome {
+    agent.Failure("no such page: search with docs_search first")
+}
+
+fn readGuideText(root linux.Root, path String) String {
+    const raw = readRootText(root, path) else { return "" }
+    trimGuide(raw, " \t\r\n\0")
+}
+
+fn withoutGuidePrefix(id String) String {
+    if text.StartsWith(id, "docs/") {
+        return texts.Slice(id, 5, text.ByteLen(id))
+    }
+    text.Copy(id)
+}
+
+fn trimGuide(value String, cut String) String {
+    var first u64 = 0
+    var last = text.ByteLen(value)
+    while first < last && guideTrimByte(cut, texts.ByteAt(value, first)) {
+        first += 1
+    }
+    while last > first && guideTrimByte(cut, texts.ByteAt(value, last - 1)) {
+        last -= 1
+    }
+    texts.Slice(value, first, last)
+}
+
+fn guideTrimByte(cut String, code u64) bool {
+    var at u64 = 0
+    while at < text.ByteLen(cut) {
+        if texts.ByteAt(cut, at) == code return true
+        at += 1
+    }
+    false
+}

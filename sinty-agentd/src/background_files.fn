@@ -1,0 +1,192 @@
+package main
+
+import busservice
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.text
+
+struct fileTaskWatch {
+    fd i32
+    document String
+    retry bool
+    folders own collections.Queue<taskFolder>
+}
+
+struct taskFolder {
+    id String
+    watch u32
+}
+
+fn newFileTaskWatch() fileTaskWatch {
+    fileTaskWatch {
+        fd = -1 document = "" retry = true
+        folders = collections.NewQueue<taskFolder>()
+    }
+}
+
+fn fileTaskToken() u64 { 19 }
+
+fn startFileTaskWatch(&bus busservice.Bus, &watch fileTaskWatch) void {
+    const fd = linux.NewWatcher() else { return }
+    if !bus.Watch(fd, fileTaskToken()) {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    watch.fd = fd
+    refreshFileTasks(&watch, readWorkFile(taskDirectory() + "/tasks.json",
+            "[]"))
+}
+
+fn closeFileTaskWatch(&watch fileTaskWatch) void {
+    if watch.fd >= 0 { linux.CloseDescriptor(watch.fd) }
+    watch.fd = -1
+}
+
+fn refreshFileTasks(&watch fileTaskWatch, document String) void {
+    if watch.fd < 0 return
+    if !watch.retry && document == watch.document return
+    clearFileTaskFolders(&watch)
+    watch.document = text.Copy(document)
+    watch.retry = false
+    var tasks = agent.ParseAll(document)
+    const home = clipboardDirectory(false)
+    while true {
+        match tasks.Dequeue() {
+            Some(job): { watchTaskFolder(&watch, job, home) }
+            None: { break }
+        }
+    }
+}
+
+fn clearFileTaskFolders(&watch fileTaskWatch) void {
+    while true {
+        match watch.folders.Dequeue() {
+            Some(folder): {
+                // Duplicate paths can share a kernel watch that is gone.
+                const index = i32.From(folder.watch) else { continue }
+                discard removeWatch(watch.fd, index)
+            }
+            None: { break }
+        }
+    }
+}
+
+fn watchTaskFolder(&watch fileTaskWatch, job agent.Job, home String) void {
+    if !job.Enabled return
+    match job.Trigger.Kind {
+        Files: {}
+        _: { return }
+    }
+    const path = agent.Expand(job.Trigger.Folder, home)
+    if text.Contains(path, "\0") return
+    const events = linux.Created() | linux.MovedIn() |
+        linux.SelfDeleted() | 8 | 2048 | 16777216
+    const id = linux.WatchPath(watch.fd, path, events) else {
+        watch.retry = true
+        return
+    }
+    const index = u32.From(id) else { return }
+    watch.folders.Enqueue(taskFolder { id = text.Copy(job.Id) watch = index })
+}
+
+fn checkFileTasks(&state controlService, token u64) void {
+    if token != fileTaskToken() || state.work.files.fd < 0 return
+    const batch = linux.ReadSome(state.work.files.fd, 65536) else { return }
+    var pending = collections.NewQueue<u32>()
+    collectFileEvents(&state.work.files, &pending, batch)
+    if state.control.stopped || !state.control.background return
+    runFileTasks(&state, &pending)
+}
+
+fn collectFileEvents(
+    &watch fileTaskWatch,
+    &pending collections.Queue<u32>,
+    batch bytes.Bytes
+) void {
+    const size = batch.Len() else { return }
+    var offset u64 = 0
+    while offset + 16 <= size {
+        const id = fileEventWord(batch, offset)
+        const mask = fileEventWord(batch, offset + 4)
+        const extra = fileEventWord(batch, offset + 12)
+        offset += 16 + u64.From(extra)
+        if offset > size { break }
+        const lost = linux.SelfDeleted() | 2048 | 16384
+        if (mask & lost) != 0 { watch.retry = true }
+        const updated = linux.Created() | linux.MovedIn() | 8
+        if (mask & updated) != 0 { pending.Enqueue(id) }
+    }
+}
+
+fn fileEventWord(batch bytes.Bytes, offset u64) u32 {
+    var value u32 = 0
+    var index u32 = 0
+    while index < 4 {
+        const byte = batch.At(offset + u64.From(index)) else { return 0 }
+        const word = u32.From(byte) else { return 0 }
+        value = value | (word << (index * 8))
+        index += 1
+    }
+    value
+}
+
+fn runFileTasks(&state controlService, &pending collections.Queue<u32>) void {
+    if pending.IsEmpty() return
+    const raw = readWorkFile(taskDirectory() + "/tasks.json", "[]")
+    const runs = agent.ReadDocument(readWorkFile(taskRuns(state.directory),
+            "{}")) else { return }
+    const now = goalNow()
+    var tasks = agent.ParseAll(raw)
+    while true {
+        match tasks.Dequeue() {
+            Some(job): {
+                if job.Enabled && now - readRunTime(runs, job.Id) >= 120 &&
+                    fileTaskReady(&state.work.files, &pending, job.Id) {
+                    launchBackground(&state, job.Id, job.Title,
+                        job.Prompt, false)
+                }
+            }
+            None: { break }
+        }
+    }
+}
+
+fn fileTaskReady(
+    &watch fileTaskWatch,
+    &pending collections.Queue<u32>,
+    id String
+) bool {
+    var count = watch.folders.Len()
+    var matched = false
+    while count > 0 {
+        count -= 1
+        match watch.folders.Dequeue() {
+            Some(folder): {
+                if folder.id == id && folderIsPending(&pending, folder.watch) {
+                    matched = true
+                }
+                watch.folders.Enqueue($folder)
+            }
+            None: { break }
+        }
+    }
+    matched
+}
+
+fn folderIsPending(&pending collections.Queue<u32>, id u32) bool {
+    var count = pending.Len()
+    var matched = false
+    while count > 0 {
+        count -= 1
+        match pending.Dequeue() {
+            Some(watch): {
+                if watch == id { matched = true }
+                pending.Enqueue(watch)
+            }
+            None: { break }
+        }
+    }
+    matched
+}

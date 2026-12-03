@@ -1,0 +1,224 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+import texts
+
+extern c fn validBusName(name *const u8) i32 as g_dbus_is_name
+extern c fn uniqueBusName(name *const u8) i32 as g_dbus_is_unique_name
+extern c fn desktopInfo(file *const u8) *void as g_desktop_app_info_new
+extern c fn desktopField(info *void, field *const u8) *u8
+as g_desktop_app_info_get_string
+
+fn appTarget(app String, interfaceName String) Result<desktopTarget, String> {
+    const name = appBusName(app) else problem { return .Err(problem) }
+    const path = "/" + texts.Replace(texts.Replace(app, ".", "/"), "-", "_")
+    .Ok(desktopTarget {
+        name = name path = path interfaceName = text.Copy(interfaceName)
+    })
+}
+
+fn appBusName(app String) Result<String, String> {
+    // SAFETY: the name remains terminated while GLib validates it.
+    unsafe {
+        const name = daemonCString(app)
+        if isNull(name) return .Err("out of memory")
+        const valid = validBusName(name) != 0 && uniqueBusName(name) == 0
+        nativeFree(name)
+        if !valid return .Err("invalid application id")
+        return .Ok(appBusOverride(app))
+    }
+}
+
+fn appBusOverride(app String) String {
+    // SAFETY: GLib owns the application key until it is freed.
+    unsafe {
+        const file = daemonCString(app + ".desktop")
+        if isNull(file) return text.Copy(app)
+        const info = desktopInfo(file)
+        nativeFree(file)
+        if isNull(info) return text.Copy(app)
+        const configured = desktopField(info, cString("X-Sinty-Agent-Bus"))
+        releaseFile(info)
+        if isNull(configured) return text.Copy(app)
+        var name = text.Copy(app)
+        if validBusName(configured) != 0 && uniqueBusName(configured) == 0 {
+            name = nativeText(configured)
+        }
+        nativeFree(configured)
+        return name
+    }
+}
+
+fn appAgentCall(
+    app String,
+    method String,
+    $args desktopArgs
+) agent.Outcome {
+    const target = appTarget(app, "dev.sinty.AppAgent1") else problem {
+        return agent.Failure(problem)
+    }
+    callDesktop(target, method, $args, "(s)", .Text, 120000)
+}
+
+fn appListActions(app String) String {
+    const target = appTarget(app, "org.gtk.Actions") else { return "[]" }
+    const result = callDesktop(target, "List", .Empty, "(as)", .TextList, 5000)
+    if result.Failed return "[]"
+    text.Copy(result.Text)
+}
+
+fn appIntents(app String) agent.Outcome {
+    const listed = appAgentCall(app, "ListIntents", .Empty)
+    var intents = "[]"
+    if !listed.Failed { intents = text.Copy(listed.Text) }
+    agent.Done("{\"intents\":" + intents + ",\"actions\":" +
+        appListActions(app) + "}")
+}
+
+fn appReadTool(name String, args gojson.Decoder) toolResult {
+    const app = requiredText(args, "app") else problem {
+        return justTool(agent.Failure(problem))
+    }
+    if name == "app_intents" return justTool(appIntents(app))
+    justTool(appAgentCall(app, "Context", .Empty))
+}
+
+fn declaredIntentRisk(args String) Result<agent.Risk, String> {
+    const decoder = agent.ReadDocument(args) else { return .Ok(.Irreversible) }
+    const app = requiredText(decoder, "app") else { return .Ok(.Irreversible) }
+    const intent = requiredText(decoder, "intent") else {
+        return .Ok(.Irreversible)
+    }
+    const listed = appAgentCall(app, "ListIntents", .Empty)
+    if listed.Failed return .Ok(.Irreversible)
+    const intents = agent.ReadDocument(listed.Text) else {
+        return .Ok(.Irreversible)
+    }
+    const root = intents.Root()
+    if !agent.IsList(intents, root) return .Ok(.Irreversible)
+    var items = intents.Items(root)
+    while items.Next(intents) {
+        const name = agent.OptionalText(intents, items.Value, "name", "")
+        else { continue }
+        if name != intent continue
+        const risk = agent.OptionalText(intents, items.Value, "risk", "")
+        else { return .Ok(.Irreversible) }
+        return .Ok(agent.ParseRisk(risk))
+    }
+    .Err("this application has no such intent")
+}
+
+fn appJson(args gojson.Decoder) String {
+    const payload = agent.Member(args, args.Root(), "args")
+    else { return "{}" }
+    compactAppValue(args, payload)
+}
+
+fn compactAppValue(decoder gojson.Decoder, value gojson.Value) String {
+    match decoder.Kind(value) {
+        Object: compactAppObject(decoder, value)
+        List: compactAppList(decoder, value)
+        Text: agent.Quote(decoder.Unquote(value))
+        _: agent.RawOf(decoder, value)
+    }
+}
+
+fn compactAppObject(decoder gojson.Decoder, value gojson.Value) String {
+    var fields = decoder.Members(value)
+    var written = "{"
+    var first = true
+    while fields.Next(decoder) {
+        if !first { written += "," }
+        first = false
+        written += agent.Quote(fields.Key) + ":" +
+            compactAppValue(decoder, fields.Value)
+    }
+    written + "}"
+}
+
+fn compactAppList(decoder gojson.Decoder, value gojson.Value) String {
+    var items = decoder.Items(value)
+    var written = "["
+    var first = true
+    while items.Next(decoder) {
+        if !first { written += "," }
+        first = false
+        written += compactAppValue(decoder, items.Value)
+    }
+    written + "]"
+}
+
+fn invokeApplication(app String, intent String, payload String)
+agent.Outcome {
+    const pair = desktopPair {
+        first = text.Copy(intent) second = text.Copy(payload)
+    }
+    appAgentCall(app, "Invoke", .Two(pair))
+}
+
+fn invokeAppTool(&journal agent.Journal, args gojson.Decoder) toolResult {
+    const app = requiredText(args, "app") else problem {
+        return justTool(agent.Failure(problem))
+    }
+    const intent = requiredText(args, "intent") else problem {
+        return justTool(agent.Failure(problem))
+    }
+    const outcome = invokeApplication(app, intent, appJson(args))
+    if outcome.Failed return justTool(outcome)
+    if appResultUnverified(outcome.Text) {
+        const problem = "NOT DONE: the application read the result back " +
+            "and the change is not there. Do not tell the user it worked. "
+        return justTool(agent.Failure(problem + withoutPrivate(outcome.Text)))
+    }
+    const undo = agent.UndoOf(outcome.Text) else { return justTool(outcome) }
+    var change = agent.NewChange(realClock() / 1000000, "app_invoke",
+        intent, agent.KindOf(undo), undo)
+    change.App = text.Copy(app)
+    toolResult { outcome = outcome change = journal.Add($change) }
+}
+
+fn appResultUnverified(source String) bool {
+    const decoder = agent.ReadDocument(source) else { return false }
+    const verified = agent.OptionalBool(decoder, decoder.Root(), "verified",
+        true) else { return false }
+    !verified
+}
+
+fn appGtkAction(args gojson.Decoder) agent.Outcome {
+    const app = requiredText(args, "app") else problem {
+        return agent.Failure(problem)
+    }
+    const name = requiredText(args, "action") else problem {
+        return agent.Failure(problem)
+    }
+    const target = appTarget(app, "org.gtk.Actions") else problem {
+        return agent.Failure(problem)
+    }
+    var activation = desktopAction { name = name value = "" parameter = false }
+    match argumentText(args, "parameter") {
+        Some(value): {
+            activation.value = value
+            activation.parameter = true
+        }
+        None: {}
+    }
+    callDesktop(target, "Activate", .Action(activation), "()", .Done, 120000)
+}
+
+fn undoAppAction(&journal agent.Journal, change agent.Change) undone {
+    const listed = invokeApplication(change.App, "app_actions", "{}")
+    if listed.Failed return noAppUndo(change.Id)
+    const name = agent.UndoAction(listed.Text) else {
+        return noAppUndo(change.Id)
+    }
+    const result = invokeApplication(change.App, "app_action",
+        "{\"name\":" + agent.Quote(name) + "}")
+    if !result.Failed { journal.MarkUndone(change.Id) }
+    undoResult(change.Id, result)
+}
+
+fn noAppUndo(id u32) undone {
+    undoResult(id, agent.Failure("the application offers no undo right now"))
+}

@@ -1,0 +1,461 @@
+package main
+
+import gojson
+import sinty.agent
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+struct indexedRow {
+    page String
+    pageTitle String
+    title String
+    subtitle String
+    group String
+    kind String
+    state String
+}
+
+struct indexedPage {
+    key String
+    title String
+    rows u32
+}
+
+struct indexedValue {
+    row desktopPair
+    value String
+    isSwitch bool
+    on bool
+}
+
+fn indexedValueTuple(value indexedValue) *void {
+    // SAFETY: the tuple consumes the three new floating variants.
+    unsafe {
+        var items = TextTuple {
+            First = nativeVariant(value.row.first)
+            Second = nativeVariant(value.row.second)
+            Third = null<*void>()
+        }
+        if value.isSwitch {
+            items.Third = variantBool(1 if value.on else 0)
+        } else {
+            items.Third = nativeVariant(value.value)
+        }
+        return makeTuple(&items, 3)
+    }
+}
+
+fn settingsIndexTarget() desktopTarget {
+    desktopTarget {
+        name = "dev.sinty.desktop"
+        path = "/dev/sinty/Shell/SettingsIndex"
+        interfaceName = "dev.sinty.Shell.SettingsIndex"
+    }
+}
+
+fn indexCall(method String, $parameters desktopArgs) agent.Outcome {
+    const target = settingsIndexTarget()
+    const result = callDesktop(target, method, $parameters, "(s)", .Text, 15000)
+    if !result.Failed return result
+    agent.Failure(indexFailureReason(result.Text))
+}
+
+fn indexFailureReason(message String) String {
+    var rest = text.Copy(message)
+    while true {
+        match text.Find(rest, ": ") {
+            Some(at): { rest = texts.Slice(rest, at + 2, text.ByteLen(rest)) }
+            None: { return rest }
+        }
+    }
+    rest
+}
+
+fn indexString(args gojson.Decoder, item gojson.Value, key String)
+Result<String, String> {
+    const value = agent.Member(args, item, key) else { return .Ok("") }
+    agent.TextOf(args, value)
+}
+
+fn decodeIndexedRow(args gojson.Decoder, item gojson.Value)
+Result<indexedRow, String> {
+    if !agent.IsObject(args, item) return .Err("invalid row")
+    const page = indexString(args, item, "page") else why { return .Err(why) }
+    const pageTitle = indexString(args, item, "page_title") else why {
+        return .Err(why)
+    }
+    const title = indexString(args, item, "title") else why { return .Err(why) }
+    const subtitle = indexString(args, item, "subtitle") else why {
+        return .Err(why)
+    }
+    const group = indexString(args, item, "group") else why { return .Err(why) }
+    const kind = indexString(args, item, "kind") else why { return .Err(why) }
+    const state = indexString(args, item, "state") else why { return .Err(why) }
+    .Ok(indexedRow {
+        page = page pageTitle = pageTitle title = title subtitle = subtitle
+        group = group kind = kind state = state
+    })
+}
+
+fn decodeIndexedRows(source String)
+Result<own collections.Queue<indexedRow>, String> {
+    const failure = "the Settings index could not be read"
+    const args = agent.ReadDocument(source) else { return .Err(failure) }
+    const root = args.Root()
+    match args.Kind(root) {
+        List: {}
+        _: { return .Err(failure) }
+    }
+    var rows = collections.NewQueue<indexedRow>()
+    var matches = args.Items(root)
+    while matches.Next(args) {
+        const row = decodeIndexedRow(args, matches.Value) else {
+            return .Err(failure)
+        }
+        rows.Enqueue($row)
+    }
+    .Ok(rows)
+}
+
+fn settingWords(query String) texts.List {
+    const plain = texts.Replace(texts.Replace(query, ",", " "), "\t", " ")
+    const pieces = texts.Split(texts.Lower(plain), 32)
+    var words = texts.NewList()
+    var at = 0
+    while at < pieces.Len() {
+        const value = pieces.At(at)
+        if value != "" { words.Append($value) }
+        at += 1
+    }
+    words
+}
+
+fn indexRowMatches(row indexedRow, words texts.List) bool {
+    if words.Len() == 0 return false
+    const hay = texts.Lower(row.page + " " + row.pageTitle + " " +
+        row.title + " " + row.subtitle + " " + row.group)
+    var at = 0
+    while at < words.Len() {
+        if !text.Contains(hay, words.At(at)) return false
+        at += 1
+    }
+    true
+}
+
+fn indexedRowJson(row indexedRow) String {
+    "{\"page\":" + agent.Quote(row.page) +
+        ",\"page_title\":" + agent.Quote(row.pageTitle) +
+        ",\"title\":" + agent.Quote(row.title) +
+        ",\"subtitle\":" + agent.Quote(row.subtitle) +
+        ",\"group\":" + agent.Quote(row.group) +
+        ",\"kind\":" + agent.Quote(row.kind) +
+        ",\"state\":" + agent.Quote(row.state) + "}"
+}
+
+fn searchIndexedRows(&rows collections.Queue<indexedRow>, query String)
+agent.Outcome {
+    const words = settingWords(query)
+    var out = text.NewBuilder()
+    putIntent(&out, "{\"rows\":[")
+    var count = 0
+    while count < 60 && !rows.IsEmpty() {
+        match rows.Dequeue() {
+            Some(row): {
+                if indexRowMatches(row, words) {
+                    if count != 0 { putIntent(&out, ",") }
+                    putIntent(&out, indexedRowJson(row))
+                    count += 1
+                }
+            }
+            None: { break }
+        }
+    }
+    putIntent(&out, "],\"hint\":\"Open one with settings_open, then read " +
+        "and change it with ui_tree and ui_act on the Settings window.\"}")
+    finishIndexedJson(&out)
+}
+
+fn appendIndexedPage(&pages collections.Queue<indexedPage>, row indexedRow)
+void {
+    var count = pages.Len()
+    var found = false
+    while count > 0 {
+        match pages.Dequeue() {
+            Some(page): {
+                var item = page
+                if item.key == row.page {
+                    found = true
+                    item.rows += 1
+                }
+                pages.Enqueue($item)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    if !found {
+        pages.Enqueue(indexedPage {
+            key = text.Copy(row.page) title = text.Copy(row.pageTitle) rows = 1
+        })
+    }
+}
+
+fn listIndexedPages(&rows collections.Queue<indexedRow>) agent.Outcome {
+    var pages = collections.NewQueue<indexedPage>()
+    while !rows.IsEmpty() {
+        match rows.Dequeue() {
+            Some(row): { appendIndexedPage(&pages, row) }
+            None: { break }
+        }
+    }
+    var out = text.NewBuilder()
+    putIntent(&out, "{\"pages\":[")
+    var first = true
+    while !pages.IsEmpty() {
+        match pages.Dequeue() {
+            Some(page): {
+                if !first { putIntent(&out, ",") }
+                first = false
+                putIntent(&out, "{\"page\":" + agent.Quote(page.key) +
+                    ",\"title\":" + agent.Quote(page.title) +
+                    ",\"rows\":" + format.U32(page.rows) + "}")
+            }
+            None: { break }
+        }
+    }
+    putIntent(&out, "],\"hint\":\"Pass a query to find rows, or open a " +
+        "page with settings_open.\"}")
+    finishIndexedJson(&out)
+}
+
+fn finishIndexedJson(&out text.Builder) agent.Outcome {
+    const result = out.Finish() else { return agent.Failure("out of memory") }
+    agent.Done(result)
+}
+
+fn indexedPages(args gojson.Decoder) agent.Outcome {
+    const outcome = indexCall("Entries", .Empty)
+    if outcome.Failed {
+        return agent.Failure("the Settings index is not available: " +
+            "the Singularity shell is not running")
+    }
+    const decoded = decodeIndexedRows(outcome.Text) else why {
+        return agent.Failure(why)
+    }
+    var rows = decoded
+    match argumentText(args, "query") {
+        Some(query): searchIndexedRows(&rows, query)
+        None: listIndexedPages(&rows)
+    }
+}
+
+fn openIndexedPage(args gojson.Decoder) agent.Outcome {
+    const page = requiredText(args, "page") else why {
+        return agent.Failure(why)
+    }
+    const row = argumentOrEmpty(args, "row")
+    const target = settingsIndexTarget()
+    const params = desktopPair {
+        first = text.Copy(page) second = text.Copy(row)
+    }
+    const outcome = callDesktop(target, "Open", .Two(params), "", .Done, 15000)
+    if outcome.Failed {
+        return agent.Failure("Settings could not be opened on that page")
+    }
+    if row == "" return agent.Done("Settings is open on " + page)
+    agent.Done("Settings is open on " + page + ", row " + row)
+}
+
+fn indexedSettingRow(args gojson.Decoder) Result<desktopPair, String> {
+    const page = requiredText(args, "page") else why { return .Err(why) }
+    const title = requiredText(args, "title") else why { return .Err(why) }
+    .Ok(desktopPair { first = page second = title })
+}
+
+fn indexedTool(name String) bool {
+    name == "settings_pages" || name == "settings_open" ||
+        name == "settings_row" || name == "settings_row_set" ||
+        name == "settings_switch"
+}
+
+fn indexedSettings(
+    &journal agent.Journal,
+    name String,
+    args gojson.Decoder
+) toolResult {
+    if name == "settings_pages" return justTool(indexedPages(args))
+    if name == "settings_open" return justTool(openIndexedPage(args))
+    const row = indexedSettingRow(args) else why {
+        return justTool(agent.Failure(why))
+    }
+    if name == "settings_row" return justTool(indexCall("Describe", .Two(row)))
+    const result = setIndexedValue(name, row, args)
+    if result.Failed return justTool(result)
+    const id = recordIndexedChange(&journal, name, row, result.Text)
+    toolResult { outcome = result change = id }
+}
+
+fn indexedText(args gojson.Decoder) Result<String, String> {
+    const value = agent.Member(args, args.Root(), "value") else {
+        return .Err("missing value")
+    }
+    match args.Kind(value) {
+        Text: agent.TextOf(args, value)
+        Bool: .Ok(agent.RawOf(args, value))
+        Number: .Ok(decimalIndexValue(agent.RawOf(args, value)))
+        _: .Err("value must be text, a number or true/false")
+    }
+}
+
+fn setIndexedValue(name String, row desktopPair, args gojson.Decoder)
+agent.Outcome {
+    const setting = desktopPair {
+        first = text.Copy(row.first) second = text.Copy(row.second)
+    }
+    if name == "settings_switch" {
+        const value = agent.Member(args, args.Root(), "on") else {
+            return agent.Failure("on must be true or false")
+        }
+        const on = agent.BoolOf(args, value) else {
+            return agent.Failure("on must be true or false")
+        }
+        return indexCall("SetSwitch", .Setting(indexedValue {
+            row = setting value = "" isSwitch = true on = on
+        }))
+    }
+    const value = indexedText(args) else why { return agent.Failure(why) }
+    indexCall("SetValue", .Setting(indexedValue {
+        row = setting value = value isSwitch = false on = false
+    }))
+}
+
+struct indexedChange {
+    before String
+    after String
+}
+
+fn parseIndexedChange(name String, source String)
+Result<indexedChange, String> {
+    const reply = agent.ReadDocument(source) else { return .Err("bad value") }
+    const previous = agent.Member(reply, reply.Root(), "was") else {
+        return .Err("missing previous value")
+    }
+    const current = agent.Member(reply, reply.Root(), "now") else {
+        return .Err("missing new value")
+    }
+    if name == "settings_switch" {
+        const before = agent.BoolOf(reply, previous) else {
+            return .Err("bad previous value")
+        }
+        const after = agent.BoolOf(reply, current) else {
+            return .Err("bad new value")
+        }
+        return .Ok(indexedChange {
+            before = format.Bool(before) after = format.Bool(after)
+        })
+    }
+    .Ok(indexedChange {
+        before = compactAppValue(reply, previous)
+        after = compactAppValue(reply, current)
+    })
+}
+
+fn recordIndexedChange(
+    &journal agent.Journal,
+    name String,
+    row desktopPair,
+    source String
+) u32 {
+    const changed = parseIndexedChange(name, source) else { return 0 }
+    if changed.before == changed.after return 0
+    const when = realClock() / 1000000
+    const prefix = "Call " + name + " with page \"" + row.first +
+        "\", title \"" + row.second + "\" and "
+    if name == "settings_switch" {
+        const direction = "on" if changed.after == "true" else "off"
+        const summary = "turned " + direction + " " + row.second +
+            " in Settings"
+        const undo = prefix + "on " + changed.before + "."
+        const change = agent.NewChange(when, name, summary, .Instruction, undo)
+        return journal.Add($change)
+    }
+    const summary = "set " + row.second + " to " + changed.after +
+        " in Settings"
+    const undo = prefix + "value " + changed.before + "."
+    const change = agent.NewChange(when, name, summary, .Instruction, undo)
+    journal.Add($change)
+}
+
+fn decimalIndexValue(raw String) String {
+    const integral = parse.I64(raw)
+    match integral {
+        Ok(value): { return format.I64(value) }
+        Err(_): {}
+    }
+    const lower = texts.Lower(raw)
+    const parts = texts.Split(lower, 101)
+    const mantissa = parts.At(0)
+    var exponent i64 = 0
+    if parts.Len() == 2 {
+        const power = parse.I64(parts.At(1)) else { return text.Copy(raw) }
+        if power < -400 || power > 400 return text.Copy(raw)
+        exponent = power
+    }
+    normalizedIndexNumber(mantissa, exponent)
+}
+
+fn normalizedIndexNumber(mantissa String, exponent i64) String {
+    var sign = ""
+    var absolute = text.Copy(mantissa)
+    if text.StartsWith(mantissa, "-") {
+        sign = "-"
+        absolute = texts.Slice(mantissa, 1, text.ByteLen(mantissa))
+    }
+    const pieces = texts.Split(absolute, 46)
+    const whole = pieces.At(0)
+    const fraction = pieces.At(1)
+    const length = i64.From(text.ByteLen(whole)) else { return absolute }
+    sign + decimalFromDigits(whole + fraction, length + exponent)
+}
+
+fn decimalFromDigits(digits String, point i64) String {
+    const length = i64.From(text.ByteLen(digits)) else {
+        return text.Copy(digits)
+    }
+    if point <= 0 {
+        return cleanIndexNumber("0." + indexZeroes(0 - point) + digits)
+    }
+    if point >= length {
+        return cleanIndexNumber(digits + indexZeroes(point - length))
+    }
+    const cut = u64.From(point) else { return text.Copy(digits) }
+    cleanIndexNumber(texts.Slice(digits, 0, cut) + "." +
+        texts.Slice(digits, cut, text.ByteLen(digits)))
+}
+
+fn indexZeroes(count i64) String {
+    var left = count
+    var digits = ""
+    while left > 0 {
+        digits += "0"
+        left -= 1
+    }
+    digits
+}
+
+fn cleanIndexNumber(number String) String {
+    var start u64 = 0
+    var end = text.ByteLen(number)
+    while start + 1 < end && texts.ByteAt(number, start) == 48 &&
+        texts.ByteAt(number, start + 1) != 46 { start += 1 }
+    if text.Contains(number, ".") {
+        while end > start && texts.ByteAt(number, end - 1) == 48 {
+            end -= 1
+        }
+        if end > start && texts.ByteAt(number, end - 1) == 46 { end -= 1 }
+    }
+    texts.Slice(number, start, end)
+}

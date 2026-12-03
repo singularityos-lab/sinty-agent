@@ -1,0 +1,170 @@
+package main
+
+import sinty.agent
+import std.collections
+import std.text
+import wayland
+
+struct displayOutput {
+    object u32
+    xdg u32
+    x i32
+    y i32
+    width i32
+    height i32
+    name String
+}
+
+fn addDisplayOutput(&link displayLink, object u32) void {
+    var output = displayOutput {
+        object = object xdg = 0 x = 0 y = 0 width = 0 height = 0 name = ""
+    }
+    bindOutput(&link, &output)
+    link.outputs.Enqueue($output)
+}
+
+fn bindOutput(&link displayLink, &output displayOutput) void {
+    if link.xdg == 0 || output.xdg != 0 return
+    const id = link.connection.NewId()
+    var request = wayland.NewRequest(link.xdg, 1)
+    request.U32(id)
+    request.U32(output.object)
+    displaySend(&link, &request)
+    output.xdg = id
+}
+
+fn bindDisplayOutputs(&link displayLink) void {
+    var count = link.outputs.Len()
+    while count > 0 {
+        match link.outputs.Dequeue() {
+            Some(found): {
+                var output = found
+                bindOutput(&link, &output)
+                link.outputs.Enqueue($output)
+            }
+            None: { return }
+        }
+        count -= 1
+    }
+}
+
+fn outputEvent(&outputs collections.Queue<displayOutput>, event wayland.Event)
+void {
+    var left = outputs.Len()
+    while left > 0 {
+        match outputs.Dequeue() {
+            Some(found): {
+                var output = found
+                if output.xdg == event.Object {
+                    updateDisplayOutput(&output, event)
+                }
+                outputs.Enqueue($output)
+            }
+            None: { return }
+        }
+        left -= 1
+    }
+}
+
+fn updateDisplayOutput(&output displayOutput, event wayland.Event) void {
+    var args = wayland.ArgsOf(event)
+    if event.Opcode == 0 {
+        output.x = args.I32()
+        output.y = args.I32()
+    }
+    if event.Opcode == 1 {
+        output.width = args.I32()
+        output.height = args.I32()
+    }
+    if event.Opcode == 3 { output.name = args.Text() }
+}
+
+fn sortedDisplayOutputs(&outputs collections.Queue<displayOutput>)
+own collections.Queue<displayOutput> {
+    var sorted = collections.NewQueue<displayOutput>()
+    var count = outputs.Len()
+    while count > 0 {
+        match outputs.Dequeue() {
+            Some(found): {
+                insertDisplayOutput(&sorted, copyDisplayOutput(found))
+                outputs.Enqueue($found)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    sorted
+}
+
+fn copyDisplayOutput(value displayOutput) displayOutput {
+    displayOutput {
+        object = value.object xdg = value.xdg x = value.x y = value.y
+        width = value.width height = value.height name = text.Copy(value.name)
+    }
+}
+
+fn insertDisplayOutput(
+    &sorted collections.Queue<displayOutput>,
+    $value displayOutput
+) void {
+    var count = sorted.Len()
+    var placed = false
+    while count > 0 {
+        match sorted.Dequeue() {
+            Some(next): {
+                if !placed && outputBefore(value, next) {
+                    sorted.Enqueue(copyDisplayOutput(value))
+                    placed = true
+                }
+                sorted.Enqueue($next)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    if !placed { sorted.Enqueue($value) }
+}
+
+fn outputBefore(left displayOutput, right displayOutput) bool {
+    left.x < right.x || (left.x == right.x && left.y < right.y)
+}
+
+fn listDisplayOutputs(&outputs collections.Queue<displayOutput>)
+agent.Outcome {
+    var sorted = sortedDisplayOutputs(&outputs)
+    const count = sorted.Len()
+    var out = text.NewBuilder()
+    putIntent(&out, "[")
+    var index = 0
+    while !sorted.IsEmpty() {
+        match sorted.Dequeue() {
+            Some(output): {
+                if index > 0 { putIntent(&out, ",") }
+                putIntent(&out, displayOutputJson(output, index, count))
+                index += 1
+            }
+            None: { break }
+        }
+    }
+    putIntent(&out, "]")
+    const result = out.Finish() else {
+        return agent.Failure("out of memory")
+    }
+    agent.Done(result)
+}
+
+fn outputPosition(index i32, count i32) String {
+    if count == 1 return "only"
+    if index == 0 return "leftmost"
+    if index + 1 == count return "rightmost"
+    "middle"
+}
+
+fn displayOutputJson(output displayOutput, index i32, count i32) String {
+    "{\"name\":" + agent.Quote(output.name) +
+        ",\"x\":" + displayInteger(output.x) +
+        ",\"y\":" + displayInteger(output.y) +
+        ",\"width\":" + displayInteger(output.width) +
+        ",\"height\":" + displayInteger(output.height) +
+        ",\"position\":" + agent.Quote(outputPosition(index, count)) + "}"
+}

@@ -1,0 +1,360 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+extern c fn providerHome() *const u8 as g_get_home_dir
+
+struct codexTurn {
+    said String
+    calls u32
+}
+
+fn codexArguments() String {
+    const disabled = [
+        "shell_tool", "unified_exec", "apps", "browser_use",
+        "browser_use_external", "computer_use", "in_app_browser",
+        "image_generation", "plugins", "view_image", "goals", "hooks",
+        "skill_search", "tool_suggest", "worktrees", "multi_agent",
+        "sleep_tool", "workspace_dependencies", "skill_mcp_dependency_install",
+        "shell_snapshot", "remote_plugin"
+    ]
+    var argv = "codex\0app-server\0-c\0web_search=\"disabled\"\0" +
+        "-c\0mcp_servers={}\0"
+    for feature in disabled { argv += "--disable\0" + feature + "\0" }
+    argv
+}
+
+fn codexCode(config providerConfig, question String) Result<String, String> {
+    const guest = match providerLocationFor("codex") {
+        Host: false
+        Guest: true
+        Missing: { return .Err(missingProviderProgram()) }
+    }
+    if !config.tools {
+        return runCodex(config, question, guest, "", noCodexTool)
+    }
+    const opened = openMcp() else problem { return .Err(problem) }
+    var client = opened
+    const reply = codexWithTools(&client, config, question, guest)
+    closeMcp(client)
+    reply
+}
+
+fn noCodexTool(name String, input String) Result<String, String> {
+    discard name
+    discard input
+    .Err(unreadableAnswer())
+}
+
+fn codexWithTools(
+    &client modelMcp,
+    config providerConfig,
+    question String,
+    guest bool
+) Result<String, String> {
+    const catalog = mcpCall(&client, "tools/list", "{}") else problem {
+        return .Err(problem)
+    }
+    const tools = codexDefinitions(catalog) else problem {
+        return .Err(problem)
+    }
+    codexThroughMcp(&client, config, question, guest, tools)
+}
+
+fn codexThroughMcp(
+    &client modelMcp,
+    config providerConfig,
+    question String,
+    guest bool,
+    tools String
+) Result<String, String> {
+    runCodex(config, question, guest, tools, fn(name, input) capture(&client) {
+        mcpTool(&client, name, input)
+    })
+}
+
+fn codexDefinitions(catalog String) Result<String, String> {
+    const decoder = agent.ReadDocument(catalog) else {
+        return .Err(daemonError())
+    }
+    const itemsValue = agent.Member(decoder, decoder.Root(), "tools") else {
+        return .Err(daemonError())
+    }
+    if !agent.IsList(decoder, itemsValue) return .Err(daemonError())
+    var items = decoder.Items(itemsValue)
+    var out = text.NewBuilder()
+    var first = true
+    while items.Next(decoder) {
+        const definition = codexDefinition(decoder, items.Value)
+        else { continue }
+        if !first { appendText(&out, ",") }
+        first = false
+        appendText(&out, definition)
+    }
+    const tools = out.Finish() else { return .Err("out of memory") }
+    .Ok(tools)
+}
+
+fn codexDefinition(
+    decoder gojson.Decoder,
+    tool gojson.Value
+) Result<String, String> {
+    const name = agent.Member(decoder, tool, "name") else problem {
+        return .Err(problem)
+    }
+    const schema = agent.Member(decoder, tool, "inputSchema") else problem {
+        return .Err(problem)
+    }
+    const description = match agent.Member(decoder, tool, "description") {
+        Ok(value): agent.RawOf(decoder, value)
+        Err(_): "\"\""
+    }
+    .Ok("{\"type\":\"function\",\"name\":" + agent.RawOf(decoder, name) +
+        ",\"description\":" + description + ",\"inputSchema\":" +
+        agent.RawOf(decoder, schema) + "}")
+}
+
+fn runCodex(
+    config providerConfig,
+    question String,
+    guest bool,
+    tools String,
+    callTool fn(String, String) Result<String, String>
+) Result<String, String> {
+    const program = providerProgram("codex", codexArguments(), guest)
+    else problem { return .Err(problem) }
+    const child = spawnCodex(program) else problem { return .Err(problem) }
+    const result = setupCodex(child, config, question, tools, callTool)
+    closeProviderChild(child)
+    result
+}
+
+fn setupCodex(
+    child providerChild,
+    config providerConfig,
+    question String,
+    tools String,
+    callTool fn(String, String) Result<String, String>
+) Result<String, String> {
+    match openLines(child.output) {
+        Some(input): {
+            var rpc = codexRPC { output = child.input input = input }
+            const result = codexSession(&rpc, config, question, tools, callTool)
+            closeLines(rpc.input)
+            return result
+        }
+        None: .Err(providerUnavailable())
+    }
+}
+
+fn codexInitialize(&rpc codexRPC) Result<void, String> {
+    const init = "{\"id\":1,\"method\":\"initialize\",\"params\":{" +
+        "\"clientInfo\":{\"name\":\"sinty\",\"version\":\"0.1\"}," +
+        "\"capabilities\":{\"experimentalApi\":true}}}"
+    match rpcSend(rpc.output, init) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    match rpcResult(&rpc, 1) {
+        Ok(_): {}
+        Err(problem): { return .Err(problem) }
+    }
+    rpcSend(rpc.output, "{\"method\":\"initialized\"}")
+}
+
+fn codexThreadArgs(config providerConfig, tools String) String {
+    var fields = "{\"ephemeral\":true,\"approvalPolicy\":\"never\"," +
+        "\"sandbox\":\"read-only\",\"developerInstructions\":" +
+        agent.Quote(systemPrompt()) + ",\"cwd\":" + agent.Quote(codexHome())
+    if tools != "" { fields += ",\"dynamicTools\":[" + tools + "]" }
+    if config.model != "" {
+        fields += ",\"model\":" + agent.Quote(config.model)
+    }
+    fields + "}"
+}
+
+fn codexHome() String {
+    // SAFETY: GLib supplies a process-lifetime C string.
+    unsafe {
+        return nativeText(providerHome())
+    }
+}
+
+fn codexThread(&rpc codexRPC, config providerConfig, tools String)
+Result<String, String> {
+    const request = "{\"id\":2,\"method\":\"thread/start\",\"params\":" +
+        codexThreadArgs(config, tools) + "}"
+    match rpcSend(rpc.output, request) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    const result = rpcResult(&rpc, 2) else problem { return .Err(problem) }
+    const decoder = agent.ReadDocument(result) else {
+        return .Err(unreadableAnswer())
+    }
+    const thread = agent.Member(decoder, decoder.Root(), "thread") else {
+        return .Err(unreadableAnswer())
+    }
+    const id = agent.Member(decoder, thread, "id") else {
+        return .Err(unreadableAnswer())
+    }
+    const textID = agent.TextOf(decoder, id) else {
+        return .Err(unreadableAnswer())
+    }
+    .Ok(textID)
+}
+
+fn codexSession(
+    &rpc codexRPC,
+    config providerConfig,
+    question String,
+    tools String,
+    callTool fn(String, String) Result<String, String>
+) Result<String, String> {
+    match codexInitialize(&rpc) {
+        Ok: {}
+        Err(problem): { return .Err(problem) }
+    }
+    const thread = codexThread(&rpc, config, tools) else problem {
+        return .Err(problem)
+    }
+    const message = "{\"id\":3,\"method\":\"turn/start\",\"params\":{" +
+        "\"threadId\":" + agent.Quote(thread) +
+        ",\"input\":[{\"type\":\"text\"," +
+        "\"text\":" + agent.Quote(question) + "}]}}"
+    match rpcSend(rpc.output, message) {
+        Ok: codexAwait(&rpc, config.tools, callTool)
+        Err(problem): .Err(problem)
+    }
+}
+
+fn codexAwait(
+    &rpc codexRPC,
+    allowed bool,
+    callTool fn(String, String) Result<String, String>
+) Result<String, String> {
+    var state = codexTurn { said = "" calls = 0 }
+    while true {
+        const decoder = rpcNext(&rpc) else problem { return .Err(problem) }
+        const event = codexEvent(&rpc, &state, decoder, allowed, callTool)
+        else problem { return .Err(problem) }
+        if event return .Ok(text.Copy(state.said))
+    }
+    .Err(providerUnavailable())
+}
+
+fn codexEvent(
+    &rpc codexRPC,
+    &state codexTurn,
+    decoder gojson.Decoder,
+    allowed bool,
+    callTool fn(String, String) Result<String, String>
+) Result<bool, String> {
+    const root = decoder.Root()
+    const method = fieldText(decoder, root, "method")
+    match agent.Member(decoder, root, "id") {
+        Ok(id): {
+            return codexRequest(&rpc, &state, decoder, id, allowed, callTool)
+        }
+        Err(_): {}
+    }
+    if method == "item/completed" { codexMessage(&state, decoder) }
+    if method == "turn/completed" return codexFinish(decoder)
+    .Ok(false)
+}
+
+fn codexRequest(
+    &rpc codexRPC,
+    &state codexTurn,
+    decoder gojson.Decoder,
+    id gojson.Value,
+    allowed bool,
+    callTool fn(String, String) Result<String, String>
+) Result<bool, String> {
+    const root = decoder.Root()
+    const name = agent.Member(decoder, root, "method") else {
+        return rpcAcknowledgement(decoder, root)
+    }
+    const method = agent.TextOf(decoder, name) else {
+        return rpcAcknowledgement(decoder, root)
+    }
+    const raw = agent.RawOf(decoder, id)
+    if method != "item/tool/call" || !allowed {
+        return sentRPC(rpcReject(rpc.output, raw))
+    }
+    state.calls += 1
+    if state.calls > 250 return .Err("stopped after too many steps")
+    codexTool(rpc.output, raw, decoder, callTool)
+}
+
+fn rpcAcknowledgement(
+    decoder gojson.Decoder,
+    root gojson.Value
+) Result<bool, String> {
+    if rpcHas(decoder, root, "error") return .Err(providerUnavailable())
+    .Ok(false)
+}
+
+fn sentRPC(status Result<void, String>) Result<bool, String> {
+    match status {
+        Ok: .Ok(false)
+        Err(problem): .Err(text.Copy(problem))
+    }
+}
+
+fn codexTool(
+    output i32,
+    id String,
+    decoder gojson.Decoder,
+    callTool fn(String, String) Result<String, String>
+) Result<bool, String> {
+    const params = agent.Member(decoder, decoder.Root(), "params") else {
+        return .Err(unreadableAnswer())
+    }
+    const toolName = agent.Member(decoder, params, "tool") else {
+        return .Err(unreadableAnswer())
+    }
+    const name = agent.TextOf(decoder, toolName) else {
+        return .Err(unreadableAnswer())
+    }
+    const args = match agent.Member(decoder, params, "arguments") {
+        Ok(value): agent.RawOf(decoder, value)
+        Err(_): "null"
+    }
+    const response = callTool(name, args) else problem { return .Err(problem) }
+    const result = "{\"id\":" + id + ",\"result\":{\"contentItems\":[" +
+        "{\"type\":\"inputText\",\"text\":" + agent.Quote(response) +
+        "}],\"success\":true}}"
+    sentRPC(rpcSend(output, result))
+}
+
+fn codexMessage(&state codexTurn, decoder gojson.Decoder) void {
+    const params = agent.Member(decoder, decoder.Root(), "params") else {
+        return
+    }
+    const item = agent.Member(decoder, params, "item") else { return }
+    if fieldText(decoder, item, "type") != "agentMessage" return
+    const value = agent.Member(decoder, item, "text") else { return }
+    const message = agent.TextOf(decoder, value) else { return }
+    state.said = message
+}
+
+fn codexFinish(decoder gojson.Decoder) Result<bool, String> {
+    const params = agent.Member(decoder, decoder.Root(), "params") else {
+        return .Err(unreadableAnswer())
+    }
+    const turn = agent.Member(decoder, params, "turn") else {
+        return .Err(unreadableAnswer())
+    }
+    if fieldText(decoder, turn, "status") == "completed" return .Ok(true)
+    match agent.Member(decoder, turn, "error") {
+        Ok(failure): {
+            const message = fieldText(decoder, failure, "message")
+            if message != "" { modelStderr(message + "\n") }
+        }
+        Err(_): {}
+    }
+    .Err(providerUnavailable())
+}

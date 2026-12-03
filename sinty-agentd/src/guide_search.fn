@@ -1,0 +1,194 @@
+package main
+
+import linux
+import sinty.agent
+import std.collections
+import std.format
+import std.parse
+import std.text
+import texts
+
+struct guideHeading {
+    title String
+    description String
+    body String
+}
+
+fn guideFront(raw String) guideHeading {
+    var found = guideHeading {
+        title = "" description = "" body = text.Copy(raw)
+    }
+    if !text.StartsWith(raw, "---") return found
+    const size = text.ByteLen(raw)
+    const rest = texts.Slice(raw, 3, size)
+    match text.Find(rest, "\n---") {
+        Some(end): {
+            const head = texts.Slice(rest, 0, end)
+            found.title = guideField(head, "title", ":")
+            found.description = guideField(head, "description", ":")
+            found.body = guideBody(rest, end + 4)
+        }
+        None: {}
+    }
+    found
+}
+
+fn guideBody(rest String, end u64) String {
+    const tail = texts.Slice(rest, end, text.ByteLen(rest))
+    match text.Find(tail, "\n") {
+        Some(start): trimGuide(texts.Slice(tail, start,
+                text.ByteLen(tail)), " \r\n")
+        None: ""
+    }
+}
+
+fn guideField(heading String, key String, sep String) String {
+    const lines = texts.Split(heading, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        match text.Find(line, sep) {
+            Some(at): {
+                if trimGuide(texts.Slice(line, 0, at), " \t") == key {
+                    return trimGuide(texts.Slice(line, at + 1,
+                            text.ByteLen(line)), " \t\"")
+                }
+            }
+            None: {}
+        }
+    }
+    ""
+}
+
+fn guideRecord(id String, front guideHeading) String {
+    "{\"page\":" + agent.Quote(id) + ",\"title\":" + agent.Quote(front.title) +
+        ",\"description\":" + agent.Quote(front.description)
+}
+
+fn scoreGuidePages(
+    &pages collections.Queue<guidePage>,
+    root linux.Root,
+    terms texts.List
+) agent.Outcome {
+    var hits = texts.NewList()
+    var scores = texts.NewList()
+    while true {
+        match pages.Dequeue() {
+            Some(page): { scoreGuidePage(root, page, terms, &hits, &scores) }
+            None: { break }
+        }
+    }
+    if hits.Len() == 0 {
+        return agent.Failure("nothing in the user guide matches: try " +
+            "other words, in English")
+    }
+    const selected = bestGuideHits(hits, scores)
+    agent.Done("{\"results\":" + workList(selected) +
+        ",\"hint\":\"Read a page with docs_read and its page id.\"}")
+}
+
+fn scoreGuidePage(
+    root linux.Root,
+    page guidePage,
+    terms texts.List,
+    &hits texts.List,
+    &scores texts.List
+) void {
+    const front = guideFront(readGuideText(root, page.path))
+    const lower = texts.Lower(front.body)
+    const score = guideMatch(front, texts.Lower(page.id), lower, terms)
+    if score == 0 return
+    const result = guideRecord(page.id, front) + ",\"extract\":" +
+        agent.Quote(guideExtract(front.body, lower, terms)) +
+        ",\"score\":" + format.U64(score) + "}"
+    hits.Append($result)
+    scores.Append(format.U64(score))
+}
+
+fn guideMatch(front guideHeading, id String, body String, terms texts.List)
+u64 {
+    const title = texts.Lower(front.title)
+    const desc = texts.Lower(front.description)
+    var total u64 = 0
+    var index = 0
+    while index < terms.Len() {
+        const term = terms.At(index)
+        index += 1
+        if text.ByteLen(term) < 2 continue
+        if text.Contains(title, term) { total += 12 }
+        if text.Contains(id, term) { total += 6 }
+        if text.Contains(desc, term) { total += 5 }
+        total += guideOccurrences(body, term)
+    }
+    total
+}
+
+fn guideOccurrences(body String, term String) u64 {
+    var rest = text.Copy(body)
+    var count u64 = 0
+    while count < 8 {
+        match text.Find(rest, term) {
+            Some(at): {
+                count += 1
+                rest = texts.Slice(rest, at + text.ByteLen(term),
+                    text.ByteLen(rest))
+            }
+            None: { break }
+        }
+    }
+    count
+}
+
+fn guideExtract(body String, lower String, terms texts.List) String {
+    var index = 0
+    while index < terms.Len() {
+        const term = terms.At(index)
+        index += 1
+        if text.ByteLen(term) < 3 continue
+        match text.Find(lower, term) {
+            Some(at): { return guideExtractAt(body, at) }
+            None: {}
+        }
+    }
+    shortGoalText(body, 240)
+}
+
+fn guideExtractAt(body String, at u64) String {
+    var start u64 = 0
+    if at > 120 { start = at - 120 }
+    while start > 0 {
+        const ch = texts.ByteAt(body, start)
+        if ch == 32 || ch == 10 { break }
+        start -= 1
+    }
+    shortGoalText(texts.Slice(body, start, text.ByteLen(body)),
+        at + 200 - start)
+}
+
+fn bestGuideHits(hits texts.List, scores texts.List) texts.List {
+    var selected = texts.NewList()
+    var used = texts.NewList()
+    while selected.Len() < 8 {
+        const best = bestGuideHit(scores, used)
+        if best < 0 { break }
+        used.Append(format.I32(best))
+        selected.Append(hits.At(best))
+    }
+    selected
+}
+
+fn bestGuideHit(scores texts.List, used texts.List) i32 {
+    var index = 0
+    var best i32 = -1
+    var high u64 = 0
+    while index < scores.Len() {
+        const score = parse.U64(scores.At(index)) else { return best }
+        if score > high && used.Find(format.I32(index)) < 0 {
+            high = score
+            best = index
+        }
+        index += 1
+    }
+    best
+}

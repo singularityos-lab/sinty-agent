@@ -1,0 +1,235 @@
+package main
+
+import gojson
+import linux
+import sinty.agent
+import std.text
+import texts
+
+extern c fn testPictureFile(path *const u8, test i32) i32 as g_file_test
+extern c fn readPictureHead(fd i32, data *u8, length usize) isize as read
+extern c fn delayPictureSettings(settings *void) void as g_settings_delay
+extern c fn applyPictureSettings(settings *void) void as g_settings_apply
+
+fn wallpaperKey() settingKey {
+    settingKey {
+        schema = "dev.sinty.desktop" path = ""
+        key = "background-picture-uri"
+    }
+}
+
+fn remoteWallpaper(request toolPermission) bool {
+    if request.name != "wallpaper_set" return false
+    const args = agent.ReadDocument(request.args) else { return false }
+    expandClipPath(argumentOrEmpty(args, "path")) == ""
+}
+
+fn setWallpaper(&journal agent.Journal, args gojson.Decoder) toolResult {
+    const raw = argumentOrEmpty(args, "path")
+    const path = expandClipPath(raw)
+    if path == "" {
+        return justTool(agent.Failure(
+            "give the path of a picture or its web address"))
+    }
+    applyWallpaperFile(&journal, path, raw, args)
+}
+
+fn applyWallpaperFile(
+    &journal agent.Journal,
+    path String,
+    name String,
+    args gojson.Decoder
+) toolResult {
+    const before = readSetting(wallpaperKey(), false)
+    const result = setWallpaperPath(path, args)
+    if result.Failed || before.Failed return justTool(result)
+    const id = recordWallpaper(&journal, name, before.Text)
+    toolResult { outcome = result change = id }
+}
+
+fn applyDownloadedWallpaper(
+    &journal agent.Journal,
+    arguments String,
+    reply agent.Outcome
+) toolResult {
+    const mime = agent.TextField(reply.Text, "mime") else {
+        return justTool(agent.Failure("the picture could not be saved"))
+    }
+    if !text.StartsWith(mime, "image/") {
+        return justTool(agent.Failure("that address is not a picture but " +
+            mime + ": find the address of the picture itself, for example " +
+            "with web_images"))
+    }
+    const path = agent.TextField(reply.Text, "path") else {
+        return justTool(agent.Failure("the picture could not be saved"))
+    }
+    const args = agent.ReadDocument(arguments) else {
+        return justTool(agent.Failure("invalid arguments"))
+    }
+    const url = argumentOrEmpty(args, "url")
+    applyWallpaperFile(&journal, path, url, args)
+}
+
+fn setWallpaperPath(path String, args gojson.Decoder) agent.Outcome {
+    // SAFETY: the C path and URI are owned for this operation.
+    unsafe {
+        const name = daemonCString(path)
+        if isNull(name) return agent.Failure("out of memory")
+        if testPictureFile(name, 1) == 0 {
+            nativeFree(name)
+            return agent.Failure("there is no picture at that path")
+        }
+        const mime = detectPictureMime(path, name)
+        if !text.StartsWith(mime, "image/") {
+            nativeFree(name)
+            return agent.Failure("that file is not a picture but " + mime)
+        }
+        const uri = clipUriFromFile(name, null<*const u8>(), null<*void>())
+        nativeFree(name)
+        if isNull(uri) return agent.Failure("bad path")
+        const result = setPictureUri(path, uri, args)
+        nativeFree(uri)
+        return result
+    }
+}
+
+fn detectPictureMime(path String, name *const u8) String {
+    // SAFETY: the heap buffer has 512 bytes and MIME detection borrows it.
+    unsafe {
+        const head = nativeAllocate(512)
+        if isNull(head) return "application/octet-stream"
+        var size usize = 0
+        match linux.OpenFile(path, linux.ReadOnlyFlag(), 0) {
+            Ok(fd): {
+                const count = readPictureHead(fd, head, 512)
+                linux.CloseDescriptor(fd)
+                if count > 0 {
+                    match usize.From(count) {
+                        Ok(length): { size = length }
+                        Err(_): {}
+                    }
+                }
+            }
+            Err(_): {}
+        }
+        const kind = clipContentType(name, head, size, null<*void>())
+        nativeFree(head)
+        if isNull(kind) return "application/octet-stream"
+        const mime = clipTypeMime(kind)
+        nativeFree(kind)
+        const result = nativeText(mime)
+        nativeFree(mime)
+        return result if result != "" else "application/octet-stream"
+    }
+}
+
+fn setPictureUri(path String, uri *const u8, args gojson.Decoder)
+agent.Outcome {
+    // SAFETY: lookup owns the schema and settings keeps a separate reference.
+    unsafe {
+        const key = wallpaperKey()
+        const schema = settingSchema(key.schema)
+        if isNull(schema) {
+            return agent.Failure("this desktop has no wallpaper setting")
+        }
+        const settings = settingsFor(schema, "")
+        if isNull(settings) {
+            releaseSchema(schema)
+            return agent.Failure("this desktop has no wallpaper setting")
+        }
+        const result = applyWallpaper(schema, settings, path, uri, args)
+        releaseFile(settings)
+        releaseSchema(schema)
+        return result
+    }
+}
+
+fn applyWallpaper(
+    schema *void,
+    settings *void,
+    path String,
+    uri *const u8,
+    args gojson.Decoder
+) agent.Outcome {
+    // SAFETY: the settings and schema stay live through the delayed batch.
+    unsafe {
+        const key = cString("background-picture-uri")
+        if schemaHasKey(schema, key) == 0 {
+            return agent.Failure("this desktop has no wallpaper setting")
+        }
+        const address = nativeText(uri)
+        delayPictureSettings(settings)
+        discard setValue(settings, key, nativeVariant(address))
+        setPictureAttribution(schema, settings,
+            cString("background-attribution-title"),
+            argumentOrEmpty(args, "title"))
+        setPictureAttribution(schema, settings,
+            cString("background-attribution-author"),
+            argumentOrEmpty(args, "author"))
+        recordRecentPicture(schema, settings, address)
+        applyPictureSettings(settings)
+        syncSettings()
+        const value = getValue(settings, key)
+        const read = nativeText(variantString(value, null<*void>()))
+        releaseVariant(value)
+        if read != address {
+            return agent.Failure(
+                "NOT DONE: the wallpaper setting reads back " +
+                "a different picture")
+        }
+        return agent.Done("{\"wallpaper\":" + agent.Quote(path) +
+            ",\"uri\":" + agent.Quote(address) + ",\"read_back\":true}")
+    }
+}
+
+fn setPictureAttribution(
+    schema *void,
+    settings *void,
+    key *const u8,
+    value String
+) void {
+    // SAFETY: GSettings takes the floating string variant.
+    unsafe {
+        if schemaHasKey(schema, key) != 0 {
+            discard setValue(settings, key, nativeVariant(value))
+        }
+    }
+}
+
+fn recordRecentPicture(schema *void, settings *void, uri String) void {
+    // SAFETY: settings owns the key, the builder owns added variants.
+    unsafe {
+        const key = cString("recent-wallpapers")
+        if schemaHasKey(schema, key) == 0 return
+        const list = newVariantBuilder(cString("as"))
+        if isNull(list) return
+        const old = getValue(settings, key)
+        addVariant(list, nativeVariant(uri))
+        var index usize = 0
+        var kept = 1
+        while index < variantCount(old) && kept < 10 {
+            const item = variantAt(old, index)
+            const address = nativeText(variantString(item, null<*void>()))
+            if address != uri {
+                addVariant(list, nativeVariant(address))
+                kept += 1
+            }
+            releaseVariant(item)
+            index += 1
+        }
+        releaseVariant(old)
+        discard setValue(settings, key, endVariantBuilder(list))
+        releaseVariantBuilder(list)
+    }
+}
+
+fn recordWallpaper(&journal agent.Journal, raw String, old String) u32 {
+    const key = wallpaperKey()
+    const parts = texts.Split(raw, 47)
+    const name = parts.At(parts.Len() - 1)
+    var change = agent.NewChange(realClock() / 1000000, "wallpaper_set",
+        "changed the wallpaper to " + name, .Setting, old)
+    change.Schema = text.Copy(key.schema)
+    change.Key = text.Copy(key.key)
+    journal.Add($change)
+}

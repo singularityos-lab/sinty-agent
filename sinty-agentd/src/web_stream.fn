@@ -1,0 +1,271 @@
+package main
+
+import sinty.agent
+import std.bytes
+
+extern c fn sendWebAsync(
+    session *void,
+    message *void,
+    priority i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as soup_session_send_async
+extern c fn finishWebSend(session *void, result *void, errorOut *void)
+*void as soup_session_send_finish
+extern c fn readWebAsync(
+    stream *void,
+    buffer *u8,
+    size usize,
+    priority i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as g_input_stream_read_async
+extern c fn finishStreamRead(stream *void, result *void, errorOut *void)
+isize as g_input_stream_read_finish
+extern c fn newWebBuffer() *void as g_byte_array_new
+extern c fn appendWebBuffer(body *void, data *const u8, size u32)
+*void as g_byte_array_append
+extern c fn releaseWebBuffer(body *void) void as g_byte_array_unref
+
+/// Fields exported by GLib's GByteArray.
+struct WebBuffer {
+    /// Bytes owned by the array.
+    Data *u8
+    /// Number of initialized bytes.
+    Count u32
+}
+
+/// Storage kept alive until the last libsoup or GIO callback returns.
+struct WebFetchSlot {
+    /// Owned libsoup session.
+    Session *void
+    /// Owned loopback socket during an embedding request.
+    Connection *void
+    /// Raw request bytes retained by the asynchronous write.
+    Request *u8
+    /// Number of bytes to send in the request.
+    RequestSize usize
+    /// Owned request and response metadata.
+    Message *void
+    /// Owned input stream after the headers arrive.
+    Stream *void
+    /// Owned output stream during a file write.
+    Output *void
+    /// Cancellation for sending, reading and writing.
+    Cancel *void
+    /// Scratch buffer lent to the current read.
+    Scratch *u8
+    /// Owned array of received bytes.
+    Body *void
+    /// Maximum bytes consumed from the response.
+    Limit u64
+    /// Zero while pending, 1 on success, or -1 on failure.
+    Ready i32
+}
+
+fn startWebFetch(url String, form String, limit u64)
+Result<*WebFetchSlot, String> {
+    // SAFETY: the slot owns the messages and buffer until completion.
+    unsafe {
+        const slot = newStreamSlot(limit)
+        if isNull(slot) { return .Err("could not load response") }
+        (*slot).Message = newWebMessage(url, form)
+        (*slot).Session = newWebSession()
+        if isNull((*slot).Message) || isNull((*slot).Session) {
+            releaseWebFetch(slot)
+            return .Err("could not load response")
+        }
+        sendWebAsync((*slot).Session, (*slot).Message, 0,
+            (*slot).Cancel, onWebSend, slot)
+        return .Ok(slot)
+    }
+}
+
+fn newStreamSlot(limit u64) *WebFetchSlot {
+    // SAFETY: the zeroed slot is private until a callback is scheduled.
+    unsafe {
+        const slot = pointerCast<*WebFetchSlot>(nativeAllocate(
+            sizeOf<WebFetchSlot>()))
+        if isNull(slot) { return slot }
+        (*slot).Cancel = newBusCancel()
+        (*slot).Scratch = nativeAllocate(65536)
+        (*slot).Body = newWebBuffer()
+        (*slot).Limit = limit
+        if isNull((*slot).Cancel) || isNull((*slot).Scratch) ||
+            isNull((*slot).Body) {
+            releaseWebFetch(slot)
+            return null<*WebFetchSlot>()
+        }
+        return slot
+    }
+}
+
+extern c fn onWebSend(session *void, result *void, data *void) void
+as sinty_agentd_web_sent {
+    // SAFETY: GIO calls back on the daemon context while it owns the slot.
+    unsafe {
+        const slot = pointerCast<*WebFetchSlot>(data)
+        (*slot).Stream = finishWebSend(session, result, null<*void>())
+        if isNull((*slot).Stream) {
+            (*slot).Ready = -1
+            return
+        }
+        continueWebRead(slot)
+    }
+}
+
+fn continueWebRead(slot *WebFetchSlot) void {
+    // SAFETY: Scratch holds one 64 KiB read and stays alive until callback.
+    unsafe {
+        const body = pointerCast<*WebBuffer>((*slot).Body)
+        const left = (*slot).Limit - u64.From((*body).Count)
+        if left == 0 {
+            (*slot).Ready = 1
+            return
+        }
+        const stride u64 = 65536 if left > 65536 else left
+        const count = usize.From(stride)
+        readWebAsync((*slot).Stream, (*slot).Scratch, count, 0,
+            (*slot).Cancel, onWebRead, slot)
+    }
+}
+
+extern c fn onWebRead(stream *void, result *void, data *void) void
+as sinty_agentd_web_read {
+    // SAFETY: GIO owns the asynchronous read and writes at most 64 KiB.
+    unsafe {
+        const slot = pointerCast<*WebFetchSlot>(data)
+        const count = finishStreamRead(stream, result, null<*void>())
+        if count == 0 {
+            (*slot).Ready = 1
+            return
+        }
+        const length = u32.From(count) else {
+            (*slot).Ready = -1
+            return
+        }
+        discard appendWebBuffer((*slot).Body, (*slot).Scratch, length)
+        continueWebRead(slot)
+    }
+}
+
+fn webFetchReady(slot *WebFetchSlot) bool {
+    // SAFETY: the queue owns this slot on the same thread as the callbacks.
+    unsafe { return (*slot).Ready != 0 }
+}
+
+fn webFetchResult(handle *void) Result<webReply, String> {
+    if isNull(handle) return .Err("could not load response")
+    const slot = webSlot(handle)
+    // SAFETY: the slot and its byte array stay live until the body is copied.
+    unsafe {
+        if (*slot).Ready != 1 return .Err("could not load response")
+        const buffer = pointerCast<*WebBuffer>((*slot).Body)
+        const size = u64.From((*buffer).Count)
+        const body = bytes.CopyFromRaw((*buffer).Data, size) else {
+            return .Err("out of memory")
+        }
+        return .Ok(webResponse((*slot).Message, $body))
+    }
+}
+
+fn cancelWebFetch(slot *WebFetchSlot) void {
+    // SAFETY: cancellation leaves the slot live until the final callback.
+    unsafe {
+        if (*slot).Ready == 0 { cancelGioBus((*slot).Cancel) }
+    }
+}
+
+fn releaseWebFetch(slot *WebFetchSlot) void {
+    // SAFETY: no callbacks run after this slot is released.
+    unsafe {
+        if !isNull((*slot).Stream) { releaseFile((*slot).Stream) }
+        if !isNull((*slot).Output) { releaseFile((*slot).Output) }
+        if !isNull((*slot).Connection) { releaseFile((*slot).Connection) }
+        if !isNull((*slot).Message) { releaseFile((*slot).Message) }
+        if !isNull((*slot).Session) { releaseFile((*slot).Session) }
+        if !isNull((*slot).Cancel) { releaseFile((*slot).Cancel) }
+        if !isNull((*slot).Body) { releaseWebBuffer((*slot).Body) }
+        nativeFree((*slot).Request)
+        nativeFree((*slot).Scratch)
+        nativeFree(slot)
+    }
+}
+
+fn webSlot(value *void) *WebFetchSlot {
+    // SAFETY: the pending queue holds only stream slots.
+    unsafe { return pointerCast<*WebFetchSlot>(value) }
+}
+
+extern c fn openWebOutput(fd i32, closeFD i32) *void as g_unix_output_stream_new
+
+extern c fn writeWebAsync(
+    stream *void,
+    data *const u8,
+    size usize,
+    priority i32,
+    cancel *void,
+    callback extern c fn(*void, *void, *void) void,
+    slot *void
+) void as g_output_stream_write_all_async
+extern c fn finishWebWrite(
+    stream *void,
+    result *void,
+    written *void,
+    errorOut *void
+) i32 as g_output_stream_write_all_finish
+
+fn beginWebSave(handle *void, target webDownload) webProgress {
+    if isNull(handle) {
+        return .Done(agent.Failure("the file could not be downloaded"))
+    }
+    const slot = webSlot(handle)
+    // SAFETY: the queue keeps the transfer and input buffer until completion.
+    unsafe {
+        if (*slot).Ready != 1 {
+            return .Done(agent.Failure("the file could not be downloaded"))
+        }
+        const details = webResponseDetails((*slot).Message)
+        const body = pointerCast<*WebBuffer>((*slot).Body)
+        const size = u64.From((*body).Count)
+        const file = prepareWebFile(details, size, target.folder, target.name)
+            else why { return .Done(agent.Failure(why)) }
+        if !startWebWrite(slot, file.fd, (*body).Data, usize.From(size)) {
+            discardWebFile(file)
+            return .Done(agent.Failure("the file could not be written there"))
+        }
+        return .Write(webSave { file = file details = details size = size })
+    }
+}
+
+fn startWebWrite(slot *WebFetchSlot, fd i32, data *const u8, size usize) bool {
+    if size == 0 return true
+    // SAFETY: the slot retains the buffer and the queued save owns fd.
+    unsafe {
+        (*slot).Output = openWebOutput(fd, 0)
+        if isNull((*slot).Output) return false
+        (*slot).Ready = 0
+        writeWebAsync((*slot).Output, data, size, 0, (*slot).Cancel,
+            onWebWrite, slot)
+        return true
+    }
+}
+
+extern c fn onWebWrite(stream *void, result *void, data *void) void
+as sinty_agentd_web_written {
+    // SAFETY: the daemon keeps this slot until the write callback returns.
+    unsafe {
+        const slot = webSlot(data)
+        const none = null<*void>()
+        const written = finishWebWrite(stream, result, none, none) != 0
+        (*slot).Ready = 1 if written else -1
+    }
+}
+
+fn finishWebSave(handle *void, save webSave) agent.Outcome {
+    const slot = webSlot(handle)
+    // SAFETY: the save callback has returned or the file was empty.
+    unsafe { return webFileOutcome(save, (*slot).Ready == 1) }
+}

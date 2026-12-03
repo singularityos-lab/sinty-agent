@@ -1,0 +1,250 @@
+package main
+
+import sinty.agent
+import std.bytes
+import std.collections
+import std.format
+import std.text
+import wayland
+
+struct displayWindow {
+    id u32
+    object u32
+    app String
+    title String
+    pid i32
+    x i32
+    y i32
+    width i32
+    height i32
+    output String
+    flags u32
+}
+
+fn copyDisplayWindow(window displayWindow) displayWindow {
+    displayWindow {
+        id = window.id object = window.object app = text.Copy(window.app)
+        title = text.Copy(window.title) pid = window.pid x = window.x
+        y = window.y width = window.width height = window.height
+        output = text.Copy(window.output) flags = window.flags
+    }
+}
+
+fn newDisplayWindow(&link displayLink, event wayland.Event) void {
+    if event.Opcode != 0 return
+    var args = wayland.ArgsOf(event)
+    const object = args.U32()
+    if args.Short || object == 0 return
+    const id = link.nextWindow
+    link.nextWindow += 1
+    link.windows.Enqueue(displayWindow {
+        id = id object = object app = "" title = "" pid = 0
+        x = 0 y = 0 width = 0 height = 0 output = "" flags = 0
+    })
+}
+
+fn windowEvent(&link displayLink, event wayland.Event) void {
+    if event.Opcode == 6 {
+        if removeDisplayWindow(&link.windows, event.Object) {
+            displayCall(&link, event.Object, 7, 0)
+        }
+        return
+    }
+    var left = link.windows.Len()
+    while left > 0 {
+        match link.windows.Dequeue() {
+            Some(found): {
+                var window = found
+                if window.object == event.Object {
+                    updateWindow(&window, event)
+                }
+                link.windows.Enqueue($window)
+            }
+            None: { return }
+        }
+        left -= 1
+    }
+}
+
+fn removeDisplayWindow(
+    &windows collections.Queue<displayWindow>,
+    object u32
+) bool {
+    const total = windows.Len()
+    var removed = -1
+    var index = 0
+    while index < total {
+        match windows.Dequeue() {
+            Some(window): {
+                if window.object == object {
+                    removed = index
+                    index += 1
+                    continue
+                }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        index += 1
+    }
+    if removed < 0 return false
+    if removed < total - 1 { fillRemovedWindow(&windows, removed) }
+    true
+}
+
+fn fillRemovedWindow(&windows collections.Queue<displayWindow>, at i32)
+void {
+    const count = windows.Len() - 1
+    rotateWindows(&windows, count)
+    match windows.Dequeue() {
+        Some(last): {
+            rotateWindows(&windows, at)
+            windows.Enqueue($last)
+            rotateWindows(&windows, count - at)
+        }
+        None: {}
+    }
+}
+
+fn rotateWindows(&windows collections.Queue<displayWindow>, steps i32)
+void {
+    var left = steps
+    while left > 0 {
+        match windows.Dequeue() {
+            Some(window): { windows.Enqueue($window) }
+            None: { return }
+        }
+        left -= 1
+    }
+}
+
+fn updateWindow(&window displayWindow, event wayland.Event) void {
+    var args = wayland.ArgsOf(event)
+    if event.Opcode == 0 { window.title = args.Text() }
+    if event.Opcode == 1 { window.app = args.Text() }
+    if event.Opcode == 4 { window.flags = windowFlags(args.Array()) }
+}
+
+fn windowFlags(data bytes.Bytes) u32 {
+    const size = data.Len() else { return 0 }
+    var at u64 = 0
+    var flags u32 = 0
+    while at + 4 <= size {
+        const word = data.At(at) else { break }
+        const second = data.At(at + 1) else { break }
+        const third = data.At(at + 2) else { break }
+        const fourth = data.At(at + 3) else { break }
+        if word < 4 && second == 0 && third == 0 && fourth == 0 {
+            const bit = u32.From(word) else { break }
+            flags = flags | (1 << bit)
+        }
+        at += 4
+    }
+    flags
+}
+
+fn windowDetails(&link displayLink, event wayland.Event) void {
+    if event.Opcode != 0 return
+    var args = wayland.ArgsOf(event)
+    const object = args.U32()
+    if args.Short || object == 0 return
+    const geometry = link.tiling == event.Object
+    var left = link.windows.Len()
+    while left > 0 {
+        match link.windows.Dequeue() {
+            Some(found): {
+                var window = found
+                if window.object == object {
+                    readWindowDetails(&window, &args, geometry)
+                }
+                link.windows.Enqueue($window)
+            }
+            None: { return }
+        }
+        left -= 1
+    }
+}
+
+fn readWindowDetails(
+    &window displayWindow,
+    &args wayland.Args,
+    geometry bool
+) void {
+    if !geometry {
+        window.pid = args.I32()
+        return
+    }
+    window.x = args.I32()
+    window.y = args.I32()
+    window.width = args.I32()
+    window.height = args.I32()
+    discard args.U32()
+    discard args.U32()
+    window.output = args.Text()
+}
+
+fn askWindowDetails(&link displayLink) void {
+    var left = link.windows.Len()
+    const tiling = link.tiling
+    const process = link.process
+    while left > 0 {
+        match link.windows.Dequeue() {
+            Some(window): {
+                displayCall(&link, tiling, 0, window.object)
+                displayCall(&link, process, 1, window.object)
+                link.windows.Enqueue($window)
+            }
+            None: { return }
+        }
+        left -= 1
+    }
+}
+
+fn listDisplayWindows(&windows collections.Queue<displayWindow>)
+agent.Outcome {
+    var out = text.NewBuilder()
+    putIntent(&out, "[")
+    var remaining = windows.Len()
+    var first = true
+    while remaining > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if !first { putIntent(&out, ",") }
+                first = false
+                putIntent(&out, displayWindowJson(window))
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        remaining -= 1
+    }
+    putIntent(&out, "]")
+    const result = out.Finish() else {
+        return agent.Failure("out of memory")
+    }
+    agent.Done(result)
+}
+
+fn displayInteger(value i32) String {
+    format.I64(i64.From(value))
+}
+
+fn windowState(flags u32, mask u32) String {
+    "true" if (flags & mask) != 0 else "false"
+}
+
+fn displayWindowJson(window displayWindow) String {
+    "{\"id\":" + changeId(window.id) +
+        ",\"app_id\":" + agent.Quote(window.app) +
+        ",\"title\":" + agent.Quote(window.title) +
+        ",\"pid\":" + displayInteger(window.pid) +
+        ",\"x\":" + displayInteger(window.x) +
+        ",\"y\":" + displayInteger(window.y) +
+        ",\"width\":" + displayInteger(window.width) +
+        ",\"height\":" + displayInteger(window.height) +
+        ",\"output\":" + agent.Quote(window.output) +
+        ",\"focused\":" + windowState(window.flags, 4) +
+        ",\"maximized\":" + windowState(window.flags, 1) +
+        ",\"minimized\":" + windowState(window.flags, 2) +
+        ",\"fullscreen\":" + windowState(window.flags, 8) + "}"
+}

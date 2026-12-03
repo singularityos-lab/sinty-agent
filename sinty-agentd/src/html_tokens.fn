@@ -1,0 +1,183 @@
+package main
+
+import std.text
+import texts
+
+fn webSpace(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13)
+}
+
+fn webTextSpace(code u64) bool {
+    code == 32 || code == 9 || code == 10 || code == 13
+}
+
+fn webAsciiLower(code u64) u64 {
+    code + 32 if code >= 65 && code <= 90 else code
+}
+
+fn webAlphanumeric(code u64) bool {
+    const lower = webAsciiLower(code)
+    (lower >= 97 && lower <= 122) || (code >= 48 && code <= 57)
+}
+
+fn webFind(source String, from u64, byte u64) u64 {
+    const size = text.ByteLen(source)
+    var at = from
+    while at < size {
+        if texts.ByteAt(source, at) == byte return at
+        at += 1
+    }
+    size
+}
+
+fn webPrefix(source String, at u64, word String) bool {
+    const size = text.ByteLen(word)
+    if at + size > text.ByteLen(source) return false
+    var i u64 = 0
+    while i < size {
+        if webAsciiLower(texts.ByteAt(source, at + i)) !=
+            webAsciiLower(texts.ByteAt(word, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn webFindWord(source String, from u64, word String) u64 {
+    var at = from
+    const end = text.ByteLen(source)
+    const first = webAsciiLower(texts.ByteAt(word, 0))
+    while at < end {
+        if webAsciiLower(texts.ByteAt(source, at)) == first &&
+            webPrefix(source, at, word) { return at }
+        at += 1
+    }
+    end
+}
+
+fn htmlEntity(name String) Option<String> {
+    const table = "amp=&|lt=<|gt=>|quot=\"|apos='|nbsp= |mdash=-|" +
+        "ndash=-|hellip=...|laquo=\"|raquo=\"|rsquo='|lsquo='|" +
+        "rdquo=\"|ldquo=\"|copy=(c)|euro=EUR"
+    const rows = texts.Split(table, 124)
+    var i = 0
+    while i < rows.Len() {
+        const pair = texts.Split(rows.At(i), 61)
+        if pair.Is(0, name) return .Some(pair.At(1))
+        i += 1
+    }
+    numericHtmlEntity(name)
+}
+
+fn numericHtmlEntity(name String) Option<String> {
+    if !text.StartsWith(name, "#") return .None
+    const size = text.ByteLen(name)
+    var start u64 = 1
+    var radix u64 = 10
+    if webAsciiLower(texts.ByteAt(name, 1)) == 120 {
+        start = 2
+        radix = 16
+    }
+    const value = texts.ParseUnsigned(texts.Slice(name, start, size),
+        radix, 21) else { return .None }
+    if value > 1114111 || (value >= 55296 && value <= 57343) return .None
+    .Some(texts.FromCode(value))
+}
+
+fn decodeHtml(source String) String {
+    const size = text.ByteLen(source)
+    var out = text.NewBuilder()
+    var start u64 = 0
+    var at = webFind(source, 0, 38)
+    while at < size {
+        const end = htmlEntityEnd(source, at + 1)
+        if end != 0 {
+            match htmlEntity(texts.Slice(source, at + 1, end)) {
+                Some(value): {
+                    putIntent(&out, texts.Slice(source, start, at))
+                    putIntent(&out, value)
+                    start = end + 1
+                    at = end
+                }
+                None: {}
+            }
+        }
+        at = webFind(source, at + 1, 38)
+    }
+    if start == 0 return text.Copy(source)
+    putIntent(&out, texts.Slice(source, start, size))
+    const result = out.Finish() else { return "" }
+    result
+}
+
+fn htmlEntityEnd(source String, start u64) u64 {
+    const size = text.ByteLen(source)
+    var at = start
+    while at < size && at < start + 10 {
+        if texts.ByteAt(source, at) == 59 return at
+        at += 1
+    }
+    0
+}
+
+fn skipHtmlSpace(source String, from u64) u64 {
+    var at = from
+    const size = text.ByteLen(source)
+    while at < size && webSpace(texts.ByteAt(source, at)) { at += 1 }
+    at
+}
+
+fn htmlTagName(tag String, start u64) String {
+    const size = text.ByteLen(tag)
+    var end = start
+    while end < size && webAlphanumeric(texts.ByteAt(tag, end)) { end += 1 }
+    texts.Lower(texts.Slice(tag, start, end))
+}
+
+fn htmlAttribute(tag String, name String) Option<String> {
+    const size = text.ByteLen(tag)
+    const width = text.ByteLen(name)
+    var at u64 = 0
+    while at < size {
+        const start = at
+        at += 1
+        if start != 0 && !webSpace(texts.ByteAt(tag, start - 1)) continue
+        if !webPrefix(tag, start, name) continue
+        const equals = skipHtmlSpace(tag, start + width)
+        if equals >= size || texts.ByteAt(tag, equals) != 61 continue
+        return htmlAttrValue(tag, skipHtmlSpace(tag, equals + 1))
+    }
+    .None
+}
+
+fn htmlAttrValue(tag String, start u64) Option<String> {
+    const size = text.ByteLen(tag)
+    if start >= size return .None
+    const quote = texts.ByteAt(tag, start)
+    if quote == 34 || quote == 39 {
+        const end = webFind(tag, start + 1, quote)
+        if end == size return .None
+        return .Some(decodeHtml(texts.Slice(tag, start + 1, end)))
+    }
+    var end = start
+    while end < size && !webSpace(texts.ByteAt(tag, end)) { end += 1 }
+    .Some(decodeHtml(texts.Slice(tag, start, end)))
+}
+
+fn htmlAttr(tag String, name String) String {
+    match htmlAttribute(tag, name) {
+        Some(value): value
+        None: ""
+    }
+}
+
+fn htmlSkip(name String) bool {
+    name == "script" || name == "style" || name == "noscript" ||
+        name == "svg" || name == "template" || name == "iframe"
+}
+
+fn htmlBlock(name String) bool {
+    const tags = "|p|div|br|li|ul|ol|tr|table|section|article|header|" +
+        "footer|blockquote|pre|hr|dd|dt|figcaption|main|nav|aside|form|" +
+        "h1|h2|h3|h4|h5|h6|"
+    name != "" && text.Contains(tags, "|" + name + "|")
+}

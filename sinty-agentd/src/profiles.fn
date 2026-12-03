@@ -1,0 +1,72 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+fn profilesTarget() desktopTarget {
+    desktopTarget {
+        name = "dev.sinty.Profiles"
+        path = "/dev/sinty/Profiles"
+        interfaceName = "dev.sinty.Profiles1"
+    }
+}
+
+fn isProfilesTool(name String) bool {
+    name == "profiles_list" || name == "profile_activate" ||
+        name == "profile_deactivate" || name == "profile_save"
+}
+
+fn profilesTool(
+    &journal agent.Journal,
+    name String,
+    args gojson.Decoder
+) toolResult {
+    if name == "profiles_list" return justTool(listProfiles())
+    if name == "profile_activate" {
+        const id = requiredText(args, "id") else problem {
+            return justTool(agent.Failure(problem))
+        }
+        return activateProfile(&journal, id)
+    }
+    if name == "profile_deactivate" return justTool(deactivateProfile())
+    const profile = requiredText(args, "profile") else problem {
+        return justTool(agent.Failure(problem))
+    }
+    justTool(callDesktop(profilesTarget(), "SaveProfile",
+            .One(profile), "(s)", .Text, 15000))
+}
+
+fn listProfiles() agent.Outcome {
+    const target = profilesTarget()
+    const listed = callDesktop(target,
+        "ListProfiles", .Empty, "(s)", .Text, 15000)
+    if listed.Failed return listed
+    const status = callDesktop(target,
+        "Status", .Empty, "(a{sv})", .Printed, 5000)
+    if status.Failed return status
+    agent.Done("{\"status\":\"" + status.Text + "\",\"profiles\":" +
+        listed.Text + "}")
+}
+
+fn activateProfile(&journal agent.Journal, id String) toolResult {
+    const args = desktopPair { first = text.Copy(id) second = "agent" }
+    const result = callDesktop(profilesTarget(),
+        "ActivateFrom", .Two(args), "", .Done, 15000)
+    if result.Failed return justTool(result)
+    const change = agent.NewChange(realClock() / 1000000, "profile_activate",
+        "turned on profile " + id, .Profile, "profile_deactivate")
+    toolResult { outcome = result change = journal.Add($change) }
+}
+
+fn deactivateProfile() agent.Outcome {
+    callDesktop(profilesTarget(), "Deactivate", .Empty, "", .Done, 15000)
+}
+
+fn undoProfile(&journal agent.Journal, change agent.Change) undone {
+    const result = deactivateProfile()
+    if result.Failed return undoResult(change.Id, result)
+    journal.MarkUndone(change.Id)
+    undoResult(change.Id, agent.Done(
+            "undone: the profile is off and what it changed is back"))
+}

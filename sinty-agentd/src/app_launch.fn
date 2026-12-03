@@ -1,0 +1,176 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+import texts
+
+extern c fn installedApps() *void as g_app_info_get_all
+extern c fn showApp(info *void) i32 as g_app_info_should_show
+extern c fn appId(info *void) *const u8 as g_app_info_get_id
+extern c fn appDisplay(info *void) *const u8 as g_app_info_get_display_name
+extern c fn listItem(list *void, index u32) *void as g_list_nth_data
+extern c fn unlinkList(list *void, node *void) *void as g_list_remove_link
+extern c fn releaseListNode(list *void) void as g_list_free_1
+extern c fn releaseList(list *void) void as g_list_free
+extern c fn addListItem(list *void, item *void) *void as g_list_append
+extern c fn launchDefaultUri(
+    address *const u8,
+    context *void,
+    &error GioFailure
+) i32 as g_app_info_launch_default_for_uri
+extern c fn supportsUris(info *void) i32 as g_app_info_supports_uris
+extern c fn launchAppUris(
+    info *void,
+    addresses *void,
+    context *void,
+    &error GioFailure
+) i32 as g_app_info_launch_uris
+extern c fn escapeUri(value *const u8, reserved *const u8, unicode i32) *u8
+as g_uri_escape_string
+
+fn currentApps(query String) agent.Outcome {
+    // SAFETY: every list node owns one GAppInfo reference until freed.
+    unsafe {
+        var list = installedApps()
+        var out = text.NewBuilder()
+        putIntent(&out, "[")
+        var first = true
+        const filter = texts.Lower(query)
+        while !isNull(list) {
+            const info = listItem(list, 0)
+            const item = appListing(info, filter)
+            releaseFile(info)
+            const next = unlinkList(list, list)
+            releaseListNode(list)
+            list = next
+            if item == "" continue
+            if !first { putIntent(&out, ",") }
+            first = false
+            putIntent(&out, item)
+        }
+        putIntent(&out, "]")
+        const result = out.Finish() else {
+            return agent.Failure("out of memory")
+        }
+        return agent.Done(result)
+    }
+}
+
+fn appListing(info *void, filter String) String {
+    // SAFETY: GAppInfo owns the strings until its reference is released.
+    unsafe {
+        if showApp(info) == 0 return ""
+        const raw = appId(info)
+        if isNull(raw) return ""
+        const id = bareDesktopId(nativeText(raw))
+        const name = nativeText(appDisplay(info))
+        if !matchesApp(id, name, filter) return ""
+        return "{\"id\":" + agent.Quote(id) +
+            ",\"name\":" + agent.Quote(name) + "}"
+    }
+}
+
+fn bareDesktopId(id String) String {
+    if !text.EndsWith(id, ".desktop") return text.Copy(id)
+    texts.Slice(id, 0, text.ByteLen(id) - 8)
+}
+
+fn matchesApp(id String, name String, filter String) bool {
+    if filter == "" return true
+    text.Contains(texts.Lower(id), filter) ||
+        text.Contains(texts.Lower(name), filter)
+}
+
+fn openDefaultAddress(uri String) agent.Outcome {
+    // SAFETY: GIO borrows the address only for the synchronous launch.
+    unsafe {
+        const address = daemonCString(uri)
+        if isNull(address) return agent.Failure("out of memory")
+        var failure = GioFailure { Error = null<*GioError>() }
+        const launched = launchDefaultUri(address, null<*void>(), &failure)
+        nativeFree(address)
+        if launched == 0 return gioProblem(failure, "launch failed")
+        return agent.Done("opened")
+    }
+}
+
+fn openAppAddress(app String, uri String) agent.Outcome {
+    // SAFETY: the desktop info stays alive while GIO launches the URI.
+    unsafe {
+        const file = daemonCString(app + ".desktop")
+        if isNull(file) return agent.Failure("out of memory")
+        const info = desktopInfo(file)
+        nativeFree(file)
+        if isNull(info) return agent.Failure("application not found")
+        const result = launchAddress(info, uri)
+        releaseFile(info)
+        return result
+    }
+}
+
+fn launchAddress(info *void, uri String) agent.Outcome {
+    // SAFETY: the GList and terminated URI outlive the launch call.
+    unsafe {
+        if supportsUris(info) == 0 {
+            return agent.Failure("this application does not open addresses")
+        }
+        const address = daemonCString(uri)
+        if isNull(address) return agent.Failure("out of memory")
+        const addresses = addListItem(null<*void>(), address)
+        var failure = GioFailure { Error = null<*GioError>() }
+        const okay = launchAppUris(info, addresses, null<*void>(), &failure)
+        releaseList(addresses)
+        nativeFree(address)
+        if okay == 0 return gioProblem(failure, "launch failed")
+        return agent.Done("opened")
+    }
+}
+
+fn escapedUriText(value String, reserved String) String {
+    // SAFETY: GLib returns an owned escaped string and borrows inputs.
+    unsafe {
+        const raw = daemonCString(value)
+        const safe = daemonCString(reserved)
+        const escaped = escapeUri(raw, safe, 0)
+        const result = nativeText(escaped)
+        nativeFree(escaped)
+        nativeFree(safe)
+        nativeFree(raw)
+        return result
+    }
+}
+
+fn mailAddress(args gojson.Decoder) String {
+    const recipient = argumentOrEmpty(args, "to")
+    const subject = argumentOrEmpty(args, "subject")
+    const body = argumentOrEmpty(args, "body")
+    "mailto:" + escapedUriText(recipient, "@,") +
+        "?subject=" + escapedUriText(subject, "") +
+        "&body=" + escapedUriText(body, "")
+}
+
+fn argumentOrEmpty(args gojson.Decoder, field String) String {
+    match argumentText(args, field) {
+        Some(value): value
+        None: ""
+    }
+}
+
+fn isLaunchTool(name String) bool {
+    name == "apps_list" || name == "open_uri" || name == "mail_compose" ||
+        name == "notify"
+}
+
+fn launchTool(name String, args gojson.Decoder) agent.Outcome {
+    if name == "apps_list" return currentApps(argumentOrEmpty(args, "query"))
+    if name == "mail_compose" return openDefaultAddress(mailAddress(args))
+    if name == "notify" return sendNotification(args)
+    const uri = requiredText(args, "uri") else problem {
+        return agent.Failure(problem)
+    }
+    match argumentText(args, "app") {
+        Some(app): openAppAddress(app, uri)
+        None: openDefaultAddress(uri)
+    }
+}

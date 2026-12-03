@@ -1,0 +1,179 @@
+package sinty.relay
+
+import std.text
+
+extern c fn socket(domain i32, kind i32, protocol i32) i32 as socket
+extern c fn connect(fd i32, address *const void, size u32) i32 as connect
+extern c fn close(fd i32) i32 as close
+extern c fn allocate(size usize) *void as malloc
+extern c fn zeroed(count usize, size usize) *void as calloc
+extern c fn release(data *void) void as free
+extern c fn read(fd i32, data *void, size usize) isize as read
+extern c fn write(fd i32, data *const void, size usize) isize as write
+extern c fn getenv(name *const u8) *const u8 as getenv
+extern c fn exit(status i32) void as exit
+extern c fn startThread(
+    &thread usize,
+    attributes *const void,
+    entry extern c fn(*i32) *void,
+    &fd i32
+) i32 as pthread_create
+extern c fn detachThread(thread usize) i32 as pthread_detach
+
+// Connects to a Unix socket at a path supplied on the command line.
+fn ConnectUnix(path String, flags i32) i32 {
+    if len(path) >= 108 return -1
+    // SAFETY: The checked path fits in the zeroed sockaddr_un.
+    unsafe {
+        const address = pointerCast<*u8>(zeroed(1, 110))
+        if isNull(address) return -1
+        *pointerCast<*u16>(address) = 1
+        var offset usize = 0
+        while offset < len(path) {
+            const value = text.ByteAt(path, u64.From(offset)) else {
+                release(address)
+                return -1
+            }
+            const byte = u8.From(value) else {
+                release(address)
+                return -1
+            }
+            *(address + offset + 2) = byte
+            offset += 1
+        }
+        return connectAddress(address, flags)
+    }
+}
+
+// Connects to the agent socket under a native runtime directory.
+// SAFETY: directory must be a live NUL-terminated C string.
+fn ConnectRuntime(directory *const u8, flags i32) i32 {
+    // SAFETY: GLib supplies a terminated directory for this synchronous call.
+    unsafe {
+        if isNull(directory) return -1
+        const suffix = cString("/sinty-agent/mcp.sock")
+        const base = Length(directory)
+        const extra = Length(suffix)
+        if base >= 108 || extra >= 108 - base return -2
+        const address = pointerCast<*u8>(zeroed(1, 110))
+        if isNull(address) return -1
+        *pointerCast<*u16>(address) = 1
+        var offset usize = 0
+        while offset < base {
+            *(address + offset + 2) = *(directory + offset)
+            offset += 1
+        }
+        offset = 0
+        while offset < extra {
+            *(address + base + offset + 2) = *(suffix + offset)
+            offset += 1
+        }
+        return connectAddress(address, flags)
+    }
+}
+
+fn connectAddress(address *u8, flags i32) i32 {
+    // SAFETY: callers transfer a complete 110-byte sockaddr_un allocation.
+    unsafe {
+        const fd = socket(1, 1 | flags, 0)
+        var status = -1
+        if fd >= 0 {
+            status = connect(fd, address, 110)
+        }
+        release(address)
+        if status != 0 {
+            if fd >= 0 { discard close(fd) }
+            return -1
+        }
+        return fd
+    }
+}
+
+// Counts bytes in a non-null C string.
+// SAFETY: value must be a live NUL-terminated C string.
+fn Length(value *const u8) usize {
+    // SAFETY: the caller passes a non-null and terminated C string.
+    unsafe {
+        var size usize = 0
+        while *(value + size) != 0 { size += 1 }
+        return size
+    }
+}
+
+// Writes the supplied bytes to a descriptor, retrying short writes.
+// SAFETY: data must hold at least size readable bytes.
+fn Write(fd i32, data *const u8, size usize) bool {
+    // SAFETY: callers supply size live bytes; write borrows them synchronously.
+    unsafe {
+        var offset usize = 0
+        while offset < size {
+            const n = write(fd, data + offset, size - offset)
+            if n <= 0 return false
+            const written = usize.From(n) else {
+                return false
+            }
+            offset += written
+        }
+        return true
+    }
+}
+
+// Sends the session token, with the original CLI length limit if bounded.
+fn SendToken(fd i32, bounded bool) bool {
+    // SAFETY: getenv returns a NUL-terminated value that remains live here.
+    unsafe {
+        const token = getenv(cString("SINTY_AGENT_TOKEN"))
+        if isNull(token) return true
+        const size = Length(token)
+        if size == 0 || (bounded && size > 73) return true
+        return Write(fd, cString("token "), 6) &&
+            Write(fd, token, size) &&
+            Write(fd, cString("\n"), 1)
+    }
+}
+
+fn pump(from i32, to i32) i32 {
+    // SAFETY: read fits the buffer and send uses only the bytes read.
+    unsafe {
+        const data = pointerCast<*u8>(allocate(65536))
+        if isNull(data) return 1
+        while true {
+            const n = read(from, data, 65536)
+            if n <= 0 {
+                release(data)
+                return 0
+            }
+            const size = usize.From(n) else {
+                release(data)
+                return 1
+            }
+            if !Write(to, data, size) {
+                release(data)
+                return 1
+            }
+        }
+        return 0
+    }
+}
+
+extern c fn receive(fd *i32) *void as sinty_agent_bridge_receive {
+    // SAFETY: main keeps the descriptor live and unchanged until process exit.
+    unsafe {
+        exit(pump(*fd, 1))
+        return null<*void>()
+    }
+}
+
+// Relays both ways until either endpoint closes or reports an error.
+fn Run(descriptor i32) i32 {
+    var fd = descriptor
+    var thread usize = 0
+    // SAFETY: pthread receives a live descriptor and a C ABI callback.
+    unsafe {
+        const started = startThread(&thread, null<*const void>(), receive, &fd)
+        if started != 0 return -1
+    }
+    discard detachThread(thread)
+    exit(pump(0, fd))
+    0
+}

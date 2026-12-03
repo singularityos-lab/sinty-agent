@@ -1,0 +1,280 @@
+package main
+
+import busservice
+import linux
+import std.bytes
+import std.collections
+import std.text
+import texts
+import wayland
+
+extern c fn clipboardNonBlocking(
+    fd i32,
+    enabled i32,
+    &failure GioFailure
+) i32 as g_unix_set_fd_nonblocking
+
+struct clipboardSend {
+    fd i32
+    data own bytes.Bytes
+    offset u64
+    deadline i64
+}
+
+fn sourceClipMime(&items collections.Queue<clipboardData>, kind String)
+String {
+    var mimes = texts.NewList()
+    var count = items.Len()
+    while count > 0 {
+        match items.Dequeue() {
+            Some(item): {
+                const mime = text.Copy(item.mime)
+                mimes.Append($mime)
+                items.Enqueue($item)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    chooseClipMime(mimes, kind)
+}
+
+fn copySourceBytes(&items collections.Queue<clipboardData>, mime String)
+Result<own bytes.Bytes, String> {
+    var count = items.Len()
+    var copied Option<own bytes.Bytes> = .None
+    while count > 0 {
+        match items.Dequeue() {
+            Some(item): {
+                if item.mime == mime {
+                    match item.data.Copy() {
+                        Ok(data): { copied = .Some(data) }
+                        Err(_): {}
+                    }
+                }
+                items.Enqueue($item)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    match copied {
+        Some(data): .Ok(data)
+        None: .Err(clipTransferFailure())
+    }
+}
+
+fn stopClipItemSource(&link displayLink) void {
+    const source = link.clipboard.source
+    if source == 0 return
+    displayCall(&link, source, 1, 0)
+    link.clipboard.retired.Enqueue(source)
+    link.clipboard.source = 0
+    link.clipboard.items.Clear()
+}
+
+fn retiredClipboardSource(
+    &retired collections.Queue<u32>,
+    object u32,
+    remove bool
+) bool {
+    var count = retired.Len()
+    var found = false
+    while count > 0 {
+        match retired.Dequeue() {
+            Some(requested): {
+                if requested == object {
+                    found = true
+                    if remove {
+                        count -= 1
+                        continue
+                    }
+                }
+                retired.Enqueue(requested)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    found
+}
+
+fn clipSourceEvent(&link displayLink, event wayland.Event) bool {
+    if event.Object == 1 && event.Opcode == 1 {
+        var args = wayland.ArgsOf(event)
+        const gone = args.U32()
+        return retiredClipboardSource(&link.clipboard.retired, gone, true)
+    }
+    if event.Object == link.clipboard.source && event.Object != 0 {
+        if event.Opcode == 1 { stopClipItemSource(&link) }
+        if event.Opcode == 0 { queueSourceWrite(&link, event) }
+        return true
+    }
+    if !retiredClipboardSource(&link.clipboard.retired, event.Object, false) {
+        return false
+    }
+    if event.Opcode == 0 {
+        const fd = link.connection.TakeDescriptor()
+        if fd >= 0 { linux.CloseDescriptor(fd) }
+    }
+    true
+}
+
+fn queueSourceWrite(&link displayLink, event wayland.Event) void {
+    const fd = link.connection.TakeDescriptor()
+    if fd < 0 return
+    var args = wayland.ArgsOf(event)
+    const mime = args.Text()
+    if args.Short || !makeClipNonblocking(fd) {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    const data = copySourceBytes(&link.clipboard.items, mime) else {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    link.clipboard.sends.Enqueue(clipboardSend {
+        fd = fd data = data offset = 0 deadline = controlClock() + 5000000
+    })
+}
+
+fn makeClipNonblocking(fd i32) bool {
+    // SAFETY: GLib writes an owned error on failure.
+    unsafe {
+        var failure = GioFailure { Error = null<*GioError>() }
+        if clipboardNonBlocking(fd, 1, &failure) != 0 return true
+        discard gioProblem(failure, "cannot use the clipboard")
+        return false
+    }
+}
+
+fn writeClipChunk(&write clipboardSend) bool {
+    if controlClock() >= write.deadline return false
+    const size = write.data.Len() else { return false }
+    if write.offset >= size return false
+    const left = size - write.offset
+    const length = left if left < 65536 else 65536
+    const chunk = write.data.Slice(write.offset, write.offset + length)
+    else { return false }
+    const written = linux.WriteSome(write.fd, chunk) else problem {
+        return linux.NothingYet(problem)
+    }
+    if written == 0 return false
+    write.offset += written
+    write.deadline = controlClock() + 5000000
+    write.offset < size
+}
+
+fn advanceClipWrites(&sends collections.Queue<clipboardSend>) void {
+    var count = sends.Len()
+    while count > 0 {
+        match sends.Dequeue() {
+            Some(found): {
+                var job = found
+                if writeClipChunk(&job) {
+                    sends.Enqueue($job)
+                } else {
+                    linux.CloseDescriptor(job.fd)
+                }
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn clipboardSocketToken() u64 { 4294967295 }
+
+fn clipboardWriteTimeout(state controlService) i64 {
+    10 if state.clipboardBusy else -1
+}
+
+fn watchClipboardSocket(&bus busservice.Bus, &state controlService, fd i32)
+bool {
+    if state.clipboardSocket == fd return true
+    if state.clipboardSocket >= 0 { bus.Forget(state.clipboardSocket) }
+    state.clipboardSocket = -1
+    if !bus.Watch(fd, clipboardSocketToken()) return false
+    state.clipboardSocket = fd
+    true
+}
+
+fn pumpClipboardSource(&bus busservice.Bus, &state controlService, token u64)
+void {
+    const wake = token == clipboardSocketToken()
+    if state.clipboardSocket < 0 && !state.clipboardBusy return
+    const opened = displayConnection(&state.display) else { return }
+    var link = opened
+    if wake && !pollDisplayEvents(&link) {
+        bus.Forget(state.clipboardSocket)
+        state.clipboardSocket = -1
+    }
+    advanceClipWrites(&link.clipboard.sends)
+    state.clipboardBusy = !link.clipboard.sends.IsEmpty()
+    state.display.link = .Some(link)
+}
+
+fn stopClipboardSource(&bus busservice.Bus, &state controlService) void {
+    if state.clipboardSocket < 0 && !state.clipboardBusy return
+    if state.clipboardSocket >= 0 { bus.Forget(state.clipboardSocket) }
+    const opened = displayConnection(&state.display) else { return }
+    var link = opened
+    while !link.clipboard.sends.IsEmpty() {
+        match link.clipboard.sends.Dequeue() {
+            Some(job): { linux.CloseDescriptor(job.fd) }
+            None: { break }
+        }
+    }
+    state.display.link = .Some(link)
+}
+
+fn announceClipItems(&link displayLink, object u32) void {
+    var count = link.clipboard.items.Len()
+    while count > 0 {
+        match link.clipboard.items.Dequeue() {
+            Some(item): {
+                var offer = wayland.NewRequest(object, 0)
+                offer.Text(item.mime)
+                displaySend(&link, &offer)
+                link.clipboard.items.Enqueue($item)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn advertiseClipboard(
+    &link displayLink,
+    $items own collections.Queue<clipboardData>,
+    first String
+) Result<void, String> {
+    if items.IsEmpty() return .Err("the clipboard is empty")
+    if link.clipboard.device == 0 || link.clipboard.manager == 0 {
+        return .Err("the compositor does not let Sinty AI use the clipboard")
+    }
+    const object = link.connection.NewId()
+    const manager = link.clipboard.manager
+    displayCall(&link, manager, 0, object)
+    stopClipItemSource(&link)
+    link.clipboard.source = object
+    link.clipboard.items = items
+    announceClipItems(&link, object)
+    const device = link.clipboard.device
+    displayCall(&link, device, 0, object)
+    waitForClipOffer(&link, object, first)
+}
+
+fn waitForClipOffer(&link displayLink, object u32, first String)
+Result<void, String> {
+    var tries = 50
+    while tries > 0 {
+        if !displaySync(&link) || link.clipboard.source != object {
+            return .Err(clipTransferFailure())
+        }
+        if selectedClipMime(&link.clipboard, first) == first return .Ok()
+        linux.Pause(10)
+        tries -= 1
+    }
+    .Err(clipTransferFailure())
+}

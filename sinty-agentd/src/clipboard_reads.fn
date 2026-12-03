@@ -1,0 +1,220 @@
+package main
+
+import busservice
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.text
+
+struct clipboardRead {
+    token u64
+    fd i32
+    request toolPermission
+    verdict String
+    mime String
+    data own bytes.Builder
+    total u64
+    deadline i64
+}
+
+fn clipboardTokenStart() u64 { 4294967296 }
+fn clipboardLimit() u64 { 67108864 }
+
+fn startClipboardRead(
+    &bus busservice.Bus,
+    &state controlService,
+    request toolPermission,
+    verdict String
+) Result<Option<agent.Outcome>, String> {
+    const arguments = agent.ReadDocument(request.args) else {
+        return .Err("invalid arguments")
+    }
+    const kind = argumentOrEmpty(arguments, "type")
+    const data = bytes.NewBuilder(clipboardLimit()) else {
+        return .Err(clipTransferFailure())
+    }
+    const opened = openClipboard(&state.display, kind) else why {
+        return .Err(why)
+    }
+    match opened {
+        Local(clip): .Ok(.Some(clipboardOutcome(clip)))
+        Pipe(pipe): {
+            queueClipboardPipe(&bus, &state, request, verdict, pipe, $data)
+            else why { return .Err(why) }
+            return .Ok(.None)
+        }
+    }
+}
+
+fn queueClipboardPipe(
+    &bus busservice.Bus,
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    pipe clipboardPipe,
+    $data own bytes.Builder
+) Result<void, String> {
+    const token = state.nextClipToken
+    state.nextClipToken += 1
+    if !bus.Watch(pipe.fd, token) {
+        linux.CloseDescriptor(pipe.fd)
+        return .Err(clipTransferFailure())
+    }
+    queueClipboardRead(&state, $clipboardRead {
+        token = token fd = pipe.fd request = copyToolPermission(request)
+        verdict = text.Copy(verdict) mime = text.Copy(pipe.mime)
+        data = data total = 0
+        deadline = controlClock() + 5000000
+    })
+    .Ok()
+}
+
+fn queueClipboardRead(&state controlService, $read clipboardRead) void {
+    if state.clipDeadline == 0 || read.deadline < state.clipDeadline {
+        state.clipDeadline = read.deadline
+    }
+    state.clipReads.Enqueue($read)
+}
+
+fn clipboardReadTimeout(state controlService) i64 {
+    if state.clipReads.IsEmpty() || state.clipDeadline == 0 return -1
+    const left = state.clipDeadline - controlClock()
+    (left + 999) / 1000 if left > 0 else 0
+}
+
+fn takeClipboardRead(&state controlService, token u64)
+Option<clipboardRead> {
+    var count = state.clipReads.Len()
+    while count > 0 {
+        match state.clipReads.Dequeue() {
+            Some(read): {
+                if read.token == token return .Some(read)
+                state.clipReads.Enqueue($read)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    .None
+}
+
+fn readClipboardChunk(&read clipboardRead) Result<bool, String> {
+    const remaining = clipboardLimit() - read.total
+    const chunk = remaining if remaining < 65536 else 65536
+    const part = linux.ReadSome(read.fd, chunk) else {
+        return .Err(clipTransferFailure())
+    }
+    const size = part.Len() else { return .Err(clipTransferFailure()) }
+    if size == 0 return .Ok(true)
+    read.data.Write(part) else { return .Err(clipTransferFailure()) }
+    read.total += size
+    read.deadline = controlClock() + 5000000
+    .Ok(read.total == clipboardLimit())
+}
+
+fn serviceClipboardRead(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    token u64
+) void {
+    match takeClipboardRead(&state, token) {
+        Some(read): {
+            var pending = read
+            const done = readClipboardChunk(&pending) else why {
+                finishClipboardRead(&bus, &state, &peers, &queue, pending,
+                    agent.Failure(why))
+                return
+            }
+            if !done {
+                queueClipboardRead(&state, $pending)
+                return
+            }
+            const result = clipboardReadOutcome(&pending)
+            finishClipboardRead(&bus, &state, &peers, &queue, pending, result)
+        }
+        None: {}
+    }
+}
+
+fn clipboardReadOutcome(&pending clipboardRead) agent.Outcome {
+    const data = pending.data.Finish() else {
+        return agent.Failure(clipTransferFailure())
+    }
+    const mime = text.Copy(pending.mime)
+    clipboardOutcome(clipboardData { mime = mime data = data })
+}
+
+fn finishClipboardRead(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    read clipboardRead,
+    result agent.Outcome
+) void {
+    closePeer(&bus, read.fd)
+    const request = copyToolPermission(read.request)
+    if !approvalPeerPresent(&peers, request) return
+    const reply = completeTool(&bus, &state, request.name, request.args,
+        read.verdict, request.owner, justTool(result))
+    finishDeferredTool(&bus, &state, &peers, &queue, request, reply)
+}
+
+fn expireClipboardReads(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue
+) void {
+    const now = controlClock()
+    if state.clipDeadline == 0 || state.clipDeadline > now return
+    state.clipDeadline = 0
+    var count = state.clipReads.Len()
+    while count > 0 {
+        match state.clipReads.Dequeue() {
+            Some(read): {
+                if read.deadline <= now {
+                    finishClipboardRead(&bus, &state, &peers, &queue, read,
+                        agent.Failure(clipTransferFailure()))
+                } else {
+                    queueClipboardRead(&state, $read)
+                }
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn cancelClipboardRead(
+    &bus busservice.Bus,
+    &state controlService,
+    serial u64
+) void {
+    var count = state.clipReads.Len()
+    while count > 0 {
+        match state.clipReads.Dequeue() {
+            Some(read): {
+                if read.request.peer == serial {
+                    closePeer(&bus, read.fd)
+                } else {
+                    state.clipReads.Enqueue($read)
+                }
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn closeClipboardReads(&bus busservice.Bus, &state controlService) void {
+    while !state.clipReads.IsEmpty() {
+        match state.clipReads.Dequeue() {
+            Some(read): { closePeer(&bus, read.fd) }
+            None: { break }
+        }
+    }
+}

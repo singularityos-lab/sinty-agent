@@ -1,0 +1,110 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+import texts
+
+fn serviceNamesReply(list agent.Outcome, query String, system bool)
+agent.Outcome {
+    if list.Failed return agent.Failure("the bus did not answer")
+    const parsed = agent.ReadDocument(list.Text) else {
+        return agent.Failure("the bus did not answer")
+    }
+    const shown = filteredServiceNames(parsed, texts.Lower(query))
+    const bus = "system" if system else "session"
+    agent.Done("{\"bus\":" + agent.Quote(bus) + ",\"services\":" +
+        workList(shown) +
+        ",\"hint\":\"Describe one with services_list and its name.\"}")
+}
+
+fn filteredServiceNames(parsed gojson.Decoder, query String) texts.List {
+    var entries = texts.NewList()
+    var items = parsed.Items(parsed.Root())
+    while items.Next(parsed) {
+        const name = agent.TextOf(parsed, items.Value) else { continue }
+        if name != "" && !text.StartsWith(name, ":") &&
+            text.Contains(texts.Lower(name), query) {
+            entries.Append($name)
+        }
+    }
+    const sorted = entries.Sorted()
+    var rendered = texts.NewList()
+    var index = 0
+    while index < sorted.Len() {
+        rendered.Append(agent.Quote(sorted.At(index)))
+        index += 1
+    }
+    rendered
+}
+
+fn serviceTreeReply(busName String, objects texts.List) agent.Outcome {
+    if objects.Len() == 0 {
+        return agent.Failure("that service is not running, or it " +
+            "describes nothing")
+    }
+    const hint = "Call a method with dbus_call: args is GVariant text of " +
+        "a tuple with the in types, such as ('text', 3). Read a property " +
+        "with method Get of org.freedesktop.DBus.Properties and args " +
+        "('interface', 'Property')."
+    agent.Done("{\"service\":" + agent.Quote(busName) + ",\"objects\":" +
+        workList(objects) + ",\"hint\":" + agent.Quote(hint) + "}")
+}
+
+fn validServicePath(busName String, path String) bool {
+    if text.Contains(busName, "\0") || text.Contains(path, "\0") return false
+    // SAFETY: both validators borrow their C strings only for the call.
+    unsafe {
+        const name = daemonCString(busName)
+        const object = daemonCString(path)
+        var valid = false
+        if !isNull(name) && !isNull(object) {
+            valid = validBusName(name) != 0 && validAccessiblePath(object) != 0
+        }
+        nativeFree(name)
+        nativeFree(object)
+        return valid
+    }
+}
+
+fn inspectServiceNode(path String, xml String, &objects texts.List)
+texts.List {
+    // SAFETY: the parse owns the node and its arrays until the final unref.
+    unsafe {
+        const document = daemonCString(xml)
+        if isNull(document) return texts.NewList()
+        const node = parseIntrospection(document, null<*void>())
+        nativeFree(document)
+        if isNull(node) return texts.NewList()
+        const interfaces = serviceInterfaces((*node).Interfaces)
+        if interfaces.Len() != 0 {
+            objects.Append("{\"path\":" + agent.Quote(path) +
+                ",\"interfaces\":" + workList(interfaces) + "}")
+        }
+        const children = serviceChildren((*node).Children)
+        dropServiceNode(node)
+        return children
+    }
+}
+
+fn serviceChildren(values *const *const u8) texts.List {
+    var children = texts.NewList()
+    // SAFETY: node owns the null-terminated array and child paths.
+    unsafe {
+        if isNull(values) return children
+        var index usize = 0
+        while !isNull(*(values + index)) {
+            const child = pointerCast<*const ServiceNode>(*(values + index))
+            const path = nativeText((*child).Path)
+            if path != "" { children.Append($path) }
+            index += 1
+        }
+    }
+    children
+}
+
+fn serviceChildPath(prefix String, path String) String {
+    if text.StartsWith(path, "/") return text.Copy(path)
+    if prefix == "/" return "/" + path
+    prefix + "/" + path
+}

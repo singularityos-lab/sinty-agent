@@ -1,0 +1,15 @@
+format foundation.package/v1
+name sinty.agentd
+version 1.0.0
+language 1
+fcs strict
+source src
+test_source tests
+dependency busservice 0.1.17 registry foundation
+dependency dbus 0.1.4 registry foundation
+dependency gojson 0.1.0 registry foundation
+dependency linux 0.1.48 registry foundation
+dependency reals 0.1.4 registry foundation
+dependency sinty.agent 1.0.0 path ../core
+dependency texts 0.1.12 registry foundation
+dependency wayland 0.1.2 registry foundation

@@ -1,0 +1,120 @@
+package main
+
+import sinty.relay
+import std.io
+import std.text
+
+extern c fn realUID() u32 as getuid
+extern c fn effectiveUID() u32 as geteuid
+extern c fn runtimeDirectory() *const u8 as g_get_user_runtime_dir
+extern c fn sleepMicros(duration usize) void as g_usleep
+
+fn stderr(message String) void {
+    // The command cannot report a closed stderr.
+    discard io.WriteStderrText(message)
+}
+
+fn fatal(message String) i32 {
+    stderr("sinty-agent: " + message + "\n")
+    1
+}
+
+fn usage() i32 {
+    stderr(
+        "sinty-agent: usage: sinty-agent mcp | status | mode " +
+        "plan|ask|auto|autopilot | stop | resume | grant | allow ID | deny ID\n"
+    )
+    1
+}
+
+fn answerID(value String) Option<u32> {
+    const first = text.ByteAt(value, 0) else { return .None }
+    if first == 43 return answerDigits(value, 1)
+    if first == 45 {
+        match answerDigits(value, 1) {
+            Some(number): {
+                if number == 0 return .Some(0)
+            }
+            None: {}
+        }
+        return .None
+    }
+    answerDigits(value, 0)
+}
+
+fn answerDigits(value String, start u64) Option<u32> {
+    var number u32 = 0
+    const length = text.ByteLen(value)
+    if start == length return .None
+    var offset = start
+    while offset < length {
+        const byte = text.ByteAt(value, offset) else { return .None }
+        offset += 1
+        if byte == 95 && offset > start + 1 && offset < length continue
+        if byte < 48 || byte > 57 return .None
+        const part = u32.From(byte - 48) else { return .None }
+        if number > (4294967295 - part) / 10 return .None
+        number = number * 10 + part
+    }
+    .Some(number)
+}
+
+fn connectBridge() i32 {
+    var tries = 0
+    var fd = -1
+    while tries < 50 {
+        // SAFETY: the GLib runtime directory is a process-lifetime C string.
+        unsafe {
+            fd = relay.ConnectRuntime(runtimeDirectory(), 524288)
+        }
+        if fd != -1 return fd
+        if tries == 0 {
+            if !activate() return -3
+        }
+        sleepMicros(100000)
+        tries += 1
+    }
+    fd
+}
+
+fn bridge() i32 {
+    const fd = connectBridge()
+    if fd == -2 return fatal("socket path too long")
+    if fd == -3 return fatal("no session bus")
+    if fd < 0 return fatal("sinty-agentd is not running")
+    if !relay.SendToken(fd, true) {
+        return fatal("sinty-agentd closed the connection")
+    }
+    if relay.Run(fd) < 0 return fatal("cannot start")
+    0
+}
+
+fn main(args [String]) i32 {
+    if realUID() == 0 || effectiveUID() == 0 {
+        return fatal("Sinty AI never runs as root")
+    }
+    if len(args) == 0 return usage()
+    if args[0] == "mcp" return bridge()
+    dispatch(args)
+}
+
+fn dispatch(args [String]) i32 {
+    const command = text.Copy(args[0])
+    if command == "status" return noArgument("GetStatus", true)
+    if command == "grant" return noArgument("GrantSession", true)
+    if command == "stop" return noArgument("Stop", false)
+    if command == "resume" return noArgument("Resume", false)
+    if len(args) < 2 return usage()
+    valueCommand(command, args[1])
+}
+
+fn valueCommand(command String, value String) i32 {
+    if command == "mode" return setMode(value)
+    if command == "allow-session" || command == "allow" || command == "deny" {
+        match answerID(value) {
+            Some(id): { return decide(command, id) }
+            None: { return usage() }
+        }
+    }
+    usage()
+}

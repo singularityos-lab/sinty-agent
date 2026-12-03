@@ -1,0 +1,237 @@
+package main
+
+import gojson
+import sinty.agent
+import std.collections
+import std.text
+
+fn accessibilityActionReply(
+    connection accessibilityConnection,
+    target desktopTarget,
+    method String,
+    args accessibilityArgs,
+    error String
+) agent.Outcome {
+    // SAFETY: the reply is an owned (b) tuple on success.
+    unsafe {
+        const reply = callAccessible(connection, target, method, "(b)", args)
+        if isNull(reply) return agent.Failure(error)
+        releaseVariant(reply)
+        return agent.Done("done")
+    }
+}
+
+fn performAccessible(
+    connection accessibilityConnection,
+    target desktopTarget,
+    verb String,
+    args gojson.Decoder
+) agent.Outcome {
+    if verb == "focus" {
+        const component = withAccessibleInterface(
+            target, "org.a11y.atspi.Component")
+        return accessibilityActionReply(connection, component, "GrabFocus",
+            .Empty, "this element cannot take focus")
+    }
+    if verb == "set_text" {
+        const value = requiredText(args, "text") else why {
+            return agent.Failure(why)
+        }
+        const editable = withAccessibleInterface(
+            target, "org.a11y.atspi.EditableText")
+        return accessibilityActionReply(connection, editable,
+            "SetTextContents", .Text(value), "this element is not editable")
+    }
+    const actions = accessibilityActions(connection, target) else why {
+        return agent.Failure(why)
+    }
+    const index = actions.Find(verb)
+    if index < 0 return agent.Failure("this element has no such action")
+    actionByIndex(connection, target, index)
+}
+
+fn actionByIndex(
+    connection accessibilityConnection,
+    target desktopTarget,
+    index i32
+)
+agent.Outcome {
+    const item = withAccessibleInterface(target, "org.a11y.atspi.Action")
+    accessibilityActionReply(connection, item, "DoAction",
+        .Int(index), "the action failed")
+}
+
+fn accessibleClickPosition(
+    &display waylandDesktop,
+    connection accessibilityConnection,
+    target desktopTarget
+) agent.Outcome {
+    const failure = "this element has no click action and no place on screen"
+    const pid = accessiblePid(connection, target.name)
+    if pid == 0 return agent.Failure(failure)
+    const bounds = match accessibleExtents(connection, target) {
+        Some(value): value
+        None: { return agent.Failure(failure) }
+    }
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return agent.Failure(failure)
+    }
+    const point = pointerPoint {
+        x = i64.From(bounds.x) + i64.From(bounds.width) / 2
+        y = i64.From(bounds.y) + i64.From(bounds.height) / 2
+    }
+    clickDisplayElement(&display, pid, point)
+}
+
+fn performAccessibleClick(
+    &display waylandDesktop,
+    connection accessibilityConnection,
+    target desktopTarget
+) agent.Outcome {
+    match accessibilityActions(connection, target) {
+        Ok(actions): {
+            const click = actions.Find("click")
+            if click >= 0 return actionByIndex(connection, target, click)
+        }
+        Err(_): {}
+    }
+    accessibleClickPosition(&display, connection, target)
+}
+
+fn findClickableWindow(&windows collections.Queue<displayWindow>, pid u32)
+Result<displayWindow, String> {
+    var chosen Option<displayWindow> = .None
+    var found = false
+    var count = windows.Len()
+    while count > 0 {
+        match windows.Dequeue() {
+            Some(window): {
+                if i64.From(window.pid) == i64.From(pid) &&
+                    (window.flags & 2) == 0 {
+                    if !found || (window.flags & 4) != 0 {
+                        chosen = .Some(copyDisplayWindow(window))
+                        found = true
+                    }
+                }
+                windows.Enqueue($window)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+    match chosen {
+        Some(window): .Ok(window)
+        None: .Err("the element has no window on screen")
+    }
+}
+
+fn clickElementPointer(
+    &link displayLink,
+    pid u32,
+    relative pointerPoint
+) Result<void, String> {
+    checkInputConsent(&link) else why { return .Err(why) }
+    ensurePointer(&link) else why { return .Err(why) }
+    askWindowDetails(&link)
+    if !displaySync(&link) return .Err("the compositor cannot be reached")
+    const window = findClickableWindow(&link.windows, pid) else why {
+        return .Err(why)
+    }
+    clickLocatedElement(&link, window, relative)
+}
+
+fn clickLocatedElement(
+    &link displayLink,
+    window displayWindow,
+    relative pointerPoint
+) Result<void, String> {
+    if (window.flags & 4) == 0 {
+        discard simpleWindowAction(&link, window.object, "focus")
+        if !settleInput(&link) return .Err("the compositor cannot be reached")
+    }
+    const point = pointerPoint {
+        x = i64.From(window.x) + relative.x
+        y = i64.From(window.y) + relative.y
+    }
+    const screens = pointerScreens(&link.outputs)
+    movePointer(&link, screens, point) else why { return .Err(why) }
+    if !settleInput(&link) return .Err("the compositor cannot be reached")
+    if !clickPointer(&link, "click") {
+        return .Err("the compositor cannot be reached")
+    }
+    .Ok()
+}
+
+fn clickDisplayElement(
+    &display waylandDesktop,
+    pid u32,
+    point pointerPoint
+) agent.Outcome {
+    const connected = displayConnection(&display) else why {
+        return agent.Failure(why)
+    }
+    var link = connected
+    const result = clickElementPointer(&link, pid, point)
+    display.link = .Some(link)
+    match result {
+        Ok: agent.Done(
+            "clicked it on screen, since it has no click action of its own")
+        Err(why): agent.Failure(why)
+    }
+}
+
+fn accessibleConsent(&display waylandDesktop) bool {
+    const connected = displayConnection(&display) else { return false }
+    var link = connected
+    const blocked = displaySync(&link) && consentPresent(&link.windows)
+    display.link = .Some(link)
+    blocked
+}
+
+fn noAccessibleClick() agent.Outcome {
+    agent.Failure("this element has no click action and no place on screen")
+}
+
+fn uiAct(&display waylandDesktop, args gojson.Decoder) agent.Outcome {
+    if accessibleConsent(&display) {
+        return agent.Failure(
+            "a consent window is open: only the user can answer it")
+    }
+    const ref = requiredText(args, "ref") else why {
+        return agent.Failure(why)
+    }
+    const verb = requiredText(args, "action") else why {
+        return agent.Failure(why)
+    }
+    const target = accessibleRef(ref) else why {
+        if verb == "click" return noAccessibleClick()
+        return agent.Failure(why)
+    }
+    runAccessibleAction(&display, target, verb, args)
+}
+
+fn runAccessibleAction(
+    &display waylandDesktop,
+    target desktopTarget,
+    verb String,
+    args gojson.Decoder
+) agent.Outcome {
+    // SAFETY: the connection belongs to this action.
+    unsafe {
+        const bus = newAccessibilityConnection(null<*void>())
+        if isNull(bus) {
+            if verb == "click" return noAccessibleClick()
+            return agent.Failure("the accessibility bus is not available")
+        }
+        const connection = accessibilityConnection {
+            bus = bus cancel = null<*void>()
+        }
+        const result = if verb == "click" {
+            performAccessibleClick(&display, connection, target)
+        } else {
+            performAccessible(connection, target, verb, args)
+        }
+        releaseFile(bus)
+        return result
+    }
+}

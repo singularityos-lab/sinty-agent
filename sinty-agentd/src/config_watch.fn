@@ -1,0 +1,89 @@
+package main
+
+import busservice
+import linux
+import std.fs
+import std.path
+import std.text
+
+extern c fn removeWatch(fd i32, watch i32) i32 as inotify_rm_watch
+
+struct configWatch {
+    fd i32
+    watch i32
+    file String
+    next String
+}
+
+fn loadConfiguration(&state controlService, file String) void {
+    const document = fs.ReadTextSync(file, 18446744073709551615)
+    else { return }
+    readControl(&state.control, document)
+}
+
+fn watchConfiguration(&bus busservice.Bus, file String) configWatch {
+    const fd = linux.NewWatcher() else { return unmonitored(file) }
+    if !bus.Watch(fd, 17) {
+        linux.CloseDescriptor(fd)
+        return unmonitored(file)
+    }
+    var watch = unmonitored(file)
+    watch.fd = fd
+    watchConfigParent(&watch)
+    watch
+}
+
+fn unmonitored(file String) configWatch {
+    configWatch { fd = -1 watch = -1 file = text.Copy(file) next = "" }
+}
+
+fn watchConfigParent(&watch configWatch) void {
+    if watch.watch >= 0 { discard removeWatch(watch.fd, watch.watch) }
+    watch.watch = -1
+    var child = text.Copy(watch.file)
+    var parent = path.Parent(child)
+    while child != parent && parent != "" {
+        const events = linux.Created() | linux.MovedIn() |
+            linux.SelfDeleted() | 8 | 2048
+        match linux.WatchPath(watch.fd, parent, events) {
+            Ok(id): {
+                watch.watch = id
+                watch.next = path.FileName(child)
+                return
+            }
+            Err(_): {}
+        }
+        child = parent
+        parent = path.Parent(child)
+    }
+}
+
+fn serviceConfiguration(&state controlService, &watch configWatch) void {
+    const batch = linux.ReadSome(watch.fd, 65536) else { return }
+    var offset u64 = 0
+    var reload = false
+    var rearm = false
+    while true {
+        match linux.ChangeAt(batch, offset) {
+            Some(change): {
+                offset = change.Next
+                if change.Watch != watch.watch continue
+                if change.Has(linux.SelfDeleted()) || change.Has(2048) {
+                    rearm = true
+                    continue
+                }
+                if change.Name != watch.next continue
+                if watch.next != path.FileName(watch.file) {
+                    rearm = true
+                    continue
+                }
+                if change.Has(8) || change.Has(linux.MovedIn()) {
+                    reload = true
+                }
+            }
+            None: { break }
+        }
+    }
+    if rearm { watchConfigParent(&watch) }
+    if rearm || reload { loadConfiguration(&state, watch.file) }
+}

@@ -1,0 +1,112 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.text
+import texts
+
+fn planTool(name String) bool {
+    name == "plans_list" || name == "plan_save" || name == "plan_step"
+}
+
+fn runPlanTool(directory String, name String, args gojson.Decoder)
+agent.Outcome {
+    const path = directory + "/plans.json"
+    if name == "plans_list" { return agent.Done(readWorkFile(path, "[]")) }
+    if name == "plan_save" { return savePlan(path, args) }
+    stepPlan(path, args)
+}
+
+fn savePlan(path String, args gojson.Decoder) agent.Outcome {
+    const raw = workArgument(args, "plan") else why {
+        return agent.Failure(why)
+    }
+    const input = agent.ReadDocument(raw) else {
+        return agent.Failure("missing plan")
+    }
+    const plan = agent.ParsePlan(input, input.Root()) else {
+        return agent.Failure("a plan needs id, title and steps with text")
+    }
+    const count = plan.Steps.Len()
+    if !agent.ValidId(plan.Id) || count == 0 {
+        return agent.Failure("a plan needs an id (letters, digits, - and _)" +
+            " and at least one step")
+    }
+    var prior = agent.ParsePlans(readWorkFile(path, "[]"))
+    var written = texts.NewList()
+    while true {
+        match prior.Dequeue() {
+            Some(old): {
+                if old.Id != plan.Id { written.Append(agent.PlanJson(old)) }
+            }
+            None: { break }
+        }
+    }
+    written.Append(agent.PlanJson(plan))
+    if !writeWorkList(path, written) {
+        return agent.Failure("cannot write the plans")
+    }
+    agent.Done("saved plan " + plan.Id + " with " +
+        format.I64(i64.From(count)) +
+        " steps; it continues after a restart while it is active")
+}
+
+fn stepNumber(args gojson.Decoder) Result<i64, String> {
+    const value = agent.Member(args, args.Root(), "step") else {
+        return .Err("missing step")
+    }
+    const number = agent.IntegerOf(args, value) else {
+        return .Err("missing step")
+    }
+    if number < 0 return .Err("missing step")
+    .Ok(number)
+}
+
+fn stepPlan(path String, args gojson.Decoder) agent.Outcome {
+    const id = requiredText(args, "id") else why { return agent.Failure(why) }
+    const step = stepNumber(args) else why { return agent.Failure(why) }
+    var plans = agent.ParsePlans(readWorkFile(path, "[]"))
+    var written = texts.NewList()
+    var done = ""
+    while true {
+        match plans.Dequeue() {
+            Some(plan): {
+                if done != "" || plan.Id != id {
+                    written.Append(agent.PlanJson(plan))
+                    continue
+                }
+                var changed = plan
+                const index = i32.From(step) else {
+                    return agent.Failure("no such step")
+                }
+                if index >= changed.Steps.Len() {
+                    return agent.Failure("no such step")
+                }
+                done = finishPlanStep(&changed, index, args)
+                written.Append(agent.PlanJson(changed))
+            }
+            None: { break }
+        }
+    }
+    if done == "" return agent.Failure("no such plan")
+    if !writeWorkList(path, written) {
+        return agent.Failure("cannot write the plans")
+    }
+    agent.Done(done)
+}
+
+fn finishPlanStep(&plan agent.Plan, index i32, args gojson.Decoder) String {
+    plan.Steps.Finish(index, argumentOrEmpty(args, "result"))
+    const status = argumentOrEmpty(args, "status")
+    if status == "active" || status == "paused" || status == "done" {
+        plan.Status = text.Copy(status)
+    }
+    const prefix = "step " + format.I64(i64.From(index)) + " done; "
+    const next = agent.NextStep(plan) else {
+        if plan.Status == "active" { plan.Status = "done" }
+        return prefix + "the plan is " + plan.Status
+    }
+    prefix + "next is step " + format.I64(i64.From(next)) +
+        ": " + plan.Steps.Text(next)
+}

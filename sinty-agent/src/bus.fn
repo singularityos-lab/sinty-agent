@@ -1,0 +1,175 @@
+package main
+
+import sinty.relay
+import std.text
+
+// GLib error record.
+struct BusError {
+    // Domain quark.
+    Domain u32
+    // Code within the domain.
+    Code i32
+    // Message owned by the error.
+    Message *const u8
+}
+
+// Output slot for GError **.
+struct BusFailure {
+    // Error assigned by GLib.
+    Error *BusError
+}
+
+// Storage for up to two tuple children.
+struct VariantPair {
+    // First tuple child.
+    First *void
+    // Second tuple child when present.
+    Second *void
+}
+
+extern c fn sessionBus(
+    kind i32,
+    cancel *void,
+    errorOut *void
+) *void as g_bus_get_sync
+extern c fn callSync(
+    bus *void,
+    peer *const u8,
+    path *const u8,
+    interfaceName *const u8,
+    method *const u8,
+    args *void,
+    replyType *const void,
+    flags i32,
+    milliseconds i32,
+    cancel *void,
+    &errorOut BusFailure
+) *void as g_dbus_connection_call_sync
+extern c fn errorFree(value *BusError) void as g_error_free
+extern c fn busRelease(value *void) void as g_object_unref
+extern c fn variantRelease(value *void) void as g_variant_unref
+extern c fn variantText(value *const u8) *void as g_variant_new_string
+extern c fn variantUInt(value u32) *void as g_variant_new_uint32
+extern c fn variantBool(value i32) *void as g_variant_new_boolean
+extern c fn variantTuple(&children VariantPair, count usize) *void
+as g_variant_new_tuple
+extern c fn variantAt(value *void, index usize) *void
+as g_variant_get_child_value
+extern c fn variantString(value *void, size *void) *const u8
+as g_variant_get_string
+extern c fn allocateText(count usize) *u8 as g_malloc0
+extern c fn freeText(value *void) void as g_free
+
+fn terminated(value String) *u8 {
+    // SAFETY: g_malloc0 supplies len + 1 writable bytes and a trailing NUL.
+    unsafe {
+        const buf = allocateText(len(value) + 1)
+        var at usize = 0
+        while at < len(value) {
+            const byte = text.ByteAt(value, u64.From(at)) else { break }
+            const raw = u8.From(byte) else { break }
+            *(buf + at) = raw
+            at += 1
+        }
+        return buf
+    }
+}
+
+fn activate() bool {
+    // SAFETY: GLib owns each variant until released or consumed by the call.
+    unsafe {
+        const bus = sessionBus(2, null<*void>(), null<*void>())
+        if isNull(bus) return false
+        var errorOut = BusFailure { Error = null<*BusError>() }
+        var args = VariantPair {
+            First = variantText(cString("dev.sinty.Agent"))
+            Second = variantUInt(0)
+        }
+        const reply = callSync(
+            bus, cString("org.freedesktop.DBus"),
+            cString("/org/freedesktop/DBus"), cString("org.freedesktop.DBus"),
+            cString("StartServiceByName"), variantTuple(&args, 2),
+            null<*const void>(), 0, 5000, null<*void>(), &errorOut
+        )
+        if !isNull(reply) { variantRelease(reply) }
+        if !isNull(errorOut.Error) { errorFree(errorOut.Error) }
+        busRelease(bus)
+        return true
+    }
+}
+
+fn invoke(method String, args *void, printReply bool) i32 {
+    // SAFETY: arguments are a floating tuple or null; the reply owns its text.
+    unsafe {
+        const bus = sessionBus(2, null<*void>(), null<*void>())
+        if isNull(bus) {
+            if !isNull(args) { variantRelease(args) }
+            return fatal("no session bus")
+        }
+        const name = terminated(method)
+        var errorOut = BusFailure { Error = null<*BusError>() }
+        const reply = callSync(
+            bus, cString("dev.sinty.Agent"), cString("/dev/sinty/Agent"),
+            cString("dev.sinty.Agent1"), name, args, null<*const void>(),
+            0, 5000, null<*void>(), &errorOut
+        )
+        freeText(name)
+        busRelease(bus)
+        if isNull(reply) {
+            stderr("sinty-agent: ")
+            if !isNull(errorOut.Error) {
+                const message = (*errorOut.Error).Message
+                discard relay.Write(2, message, relay.Length(message))
+                errorFree(errorOut.Error)
+            }
+            stderr("\n")
+            return 1
+        }
+        if printReply {
+            const child = variantAt(reply, 0)
+            const message = variantString(child, null<*void>())
+            discard relay.Write(2, message, relay.Length(message))
+            stderr("\n")
+            variantRelease(child)
+        }
+        variantRelease(reply)
+        return 0
+    }
+}
+
+fn noArgument(method String, printReply bool) i32 {
+    // SAFETY: a null variant represents the empty D-Bus tuple.
+    unsafe {
+        return invoke(method, null<*void>(), printReply)
+    }
+}
+
+fn setMode(mode String) i32 {
+    // SAFETY: GLib copies the terminated value before freeText releases it.
+    unsafe {
+        const name = terminated(mode)
+        var args = VariantPair {
+            First = variantText(name)
+            Second = null<*void>()
+        }
+        freeText(name)
+        return invoke("SetMode", variantTuple(&args, 1), false)
+    }
+}
+
+fn decide(command String, id u32) i32 {
+    // SAFETY: the pair stores both GLib variants until the tuple consumes them.
+    unsafe {
+        var args = VariantPair {
+            First = variantUInt(id)
+            Second = null<*void>()
+        }
+        if command == "allow-session" {
+            return invoke("AllowSession", variantTuple(&args, 1), false)
+        }
+        var allowed = 0
+        if command == "allow" { allowed = 1 }
+        args.Second = variantBool(allowed)
+        return invoke("Answer", variantTuple(&args, 2), false)
+    }
+}

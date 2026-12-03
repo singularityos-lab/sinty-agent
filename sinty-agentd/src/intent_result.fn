@@ -1,0 +1,135 @@
+package main
+
+import gojson
+import sinty.agent
+import std.text
+
+struct clipboardValue {
+    content String
+    sensitive bool
+    clearAfter u32
+}
+
+struct clipboardResult {
+    rest String
+    copy Option<clipboardValue>
+}
+
+enum intentEdit {
+    RemovePrivate
+    RemoveClipboard
+}
+
+fn unchangedClipboard(source String) clipboardResult {
+    clipboardResult { rest = text.Copy(source) copy = .None }
+}
+
+fn takeClipboard(source String) clipboardResult {
+    const decoder = agent.ReadDocument(source)
+    else { return unchangedClipboard(source) }
+    const root = decoder.Root()
+    const private = agent.Member(decoder, root, "private")
+    else { return unchangedClipboard(source) }
+    const clip = agent.Member(decoder, private, "clipboard")
+    else { return unchangedClipboard(source) }
+    clipboardResult {
+        rest = editIntentObject(decoder, root, .RemoveClipboard)
+        copy = clipboardRecord(decoder, clip)
+    }
+}
+
+fn clipboardRecord(
+    decoder gojson.Decoder,
+    clip gojson.Value
+) Option<clipboardValue> {
+    const value = agent.Member(decoder, clip, "text") else { return .None }
+    const content = agent.TextOf(decoder, value) else { return .None }
+    const reported = agent.OptionalBool(decoder, clip, "sensitive", false)
+    const sensitive = match reported {
+        Ok(value): value
+        Err(_): false
+    }
+    .Some(clipboardValue {
+        content = content
+        sensitive = sensitive
+        clearAfter = clipboardTimeout(decoder, clip)
+    })
+}
+
+fn clipboardTimeout(decoder gojson.Decoder, clip gojson.Value) u32 {
+    const value = agent.Member(decoder, clip, "clear_after") else { return 0 }
+    const seconds = agent.IntegerOf(decoder, value) else { return 0 }
+    if seconds <= 0 || seconds > 300 return 0
+    const safe = u32.From(seconds) else { return 0 }
+    safe
+}
+
+fn withoutPrivate(source String) String {
+    const decoder = agent.ReadDocument(source) else { return text.Copy(source) }
+    const root = decoder.Root()
+    match agent.Member(decoder, root, "private") {
+        Ok(_): editIntentObject(decoder, root, .RemovePrivate)
+        Err(_): text.Copy(source)
+    }
+}
+
+fn putIntent(&out text.Builder, value String) void {
+    // When the builder runs out of storage, nothing else can be written.
+    discard out.Write(value)
+}
+
+fn editIntentObject(
+    decoder gojson.Decoder,
+    root gojson.Value,
+    change intentEdit
+) String {
+    var out = text.NewBuilder()
+    var fields = decoder.Members(root)
+    var first = true
+    putIntent(&out, "{")
+    while fields.Next(decoder) {
+        const part = intentMember(decoder, fields.Key, fields.Value, change)
+        match part {
+            Some(value): {
+                if !first { putIntent(&out, ",") }
+                first = false
+                putIntent(&out, agent.Quote(fields.Key) + ":" + value)
+            }
+            None: {}
+        }
+    }
+    putIntent(&out, "}")
+    const result = out.Finish() else { return "{}" }
+    result
+}
+
+fn intentMember(
+    decoder gojson.Decoder,
+    key String,
+    value gojson.Value,
+    change intentEdit
+) Option<String> {
+    if key != "private" return .Some(agent.RawOf(decoder, value))
+    match change {
+        RemovePrivate: .None
+        RemoveClipboard: .Some(stripClipboard(decoder, value))
+    }
+}
+
+fn stripClipboard(decoder gojson.Decoder, object gojson.Value) String {
+    if !agent.IsObject(decoder, object) return agent.RawOf(decoder, object)
+    var fields = decoder.Members(object)
+    var out = text.NewBuilder()
+    var first = true
+    putIntent(&out, "{")
+    while fields.Next(decoder) {
+        if fields.Key == "clipboard" continue
+        if !first { putIntent(&out, ",") }
+        first = false
+        putIntent(&out, agent.Quote(fields.Key) + ":" +
+            agent.RawOf(decoder, fields.Value))
+    }
+    putIntent(&out, "}")
+    const result = out.Finish() else { return "{}" }
+    result
+}

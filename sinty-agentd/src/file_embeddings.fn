@@ -1,0 +1,320 @@
+package main
+
+import gojson
+import reals
+import sinty.agent
+import std.collections
+import std.format
+import std.text
+import texts
+
+struct embeddingCache {
+    keys texts.List
+    times texts.List
+    vectors texts.List
+}
+
+struct embeddingFile {
+    key String
+    modified i64
+    input String
+}
+
+struct embeddingJob {
+    search fileSearch
+    model String
+    query String
+    pending own collections.Queue<embeddingFile>
+    batch own collections.Queue<embeddingFile>
+}
+
+struct embeddingPlan {
+    body String
+    job embeddingJob
+}
+
+fn newEmbeddingCache() embeddingCache {
+    embeddingCache {
+        keys = texts.NewList() times = texts.NewList()
+        vectors = texts.NewList()
+    }
+}
+
+fn embeddingModel() String {
+    const path = taskDirectory() + "/config.json"
+    const raw = readWorkFile(path, "{}")
+    const model = agent.TextField(raw, "embed_model") else {
+        return "nomic-embed-text"
+    }
+    if model == "" return "nomic-embed-text"
+    model
+}
+
+fn planFileSearch(request toolPermission) webProgress {
+    const args = agent.ReadDocument(request.args) else {
+        return .Done(agent.Failure("invalid arguments"))
+    }
+    const query = requiredText(args, "query") else why {
+        return .Done(agent.Failure(why))
+    }
+    const prepared = prepareFileSearch(args, query) else why {
+        return .Done(agent.Failure(why))
+    }
+    const search = match $prepared {
+        Some(found): $found
+        None: { return .Done(emptySearch()) }
+    }
+    const model = embeddingModel()
+    const quoted = agent.Quote(model)
+    const body = embedRequest(quoted, "[" + agent.Quote(query) + "]")
+    .Embed(embeddingPlan {
+        body = body
+        job = embeddingJob {
+            search = $search model = quoted query = ""
+            pending = collections.NewQueue<embeddingFile>()
+            batch = collections.NewQueue<embeddingFile>()
+        }
+    })
+}
+
+fn embedRequest(quotedModel String, inputs String) String {
+    "{\"model\":" + quotedModel + ",\"input\":" + inputs + "}"
+}
+
+fn resumeEmbedding(
+    &cache embeddingCache,
+    $work embeddingJob,
+    reply String
+) webProgress {
+    var job = $work
+    if job.query == "" {
+        const vectors = readEmbeddings(reply, 1) else {
+            return .Done(renderEmbeddingSearch($job, cache, "words"))
+        }
+        job.query = vectors.At(0)
+        const prefix = job.model + ":"
+        const pending = uncachedEmbeddings(&job.search.files, cache, prefix)
+        job.pending = $pending
+    } else {
+        const count = job.batch.Len()
+        const vectors = readEmbeddings(reply, count) else {
+            return .Done(renderEmbeddingSearch($job, cache, "meaning"))
+        }
+        storeEmbeddings(&cache, &job.batch, vectors)
+    }
+    if job.pending.IsEmpty() {
+        return .Done(renderEmbeddingSearch($job, cache, "meaning"))
+    }
+    nextEmbeddingBatch($job)
+}
+
+fn nextEmbeddingBatch($work embeddingJob) webProgress {
+    var job = $work
+    var inputs = texts.NewList()
+    while job.batch.Len() < 32 {
+        match job.pending.Dequeue() {
+            Some(file): {
+                inputs.Append(text.Copy(file.input))
+                job.batch.Enqueue($file)
+            }
+            None: { break }
+        }
+    }
+    const body = embedRequest(job.model, workList(inputs))
+    .Embed(embeddingPlan { body = body job = $job })
+}
+
+fn renderEmbeddingSearch($work embeddingJob, cache embeddingCache, mode String)
+agent.Outcome {
+    var job = $work
+    if job.query != "" {
+        const top = bestLexicalScore(&job.search.files)
+        const prefix = job.model + ":"
+        const query = text.Copy(job.query)
+        blendEmbeddingScores(&job.search.files, cache, prefix, query, top)
+    }
+    const embeddingJob {
+        search, model as _model, query as _query,
+        pending as _pending, batch as _batch
+    } = $job
+    const fileSearch { files, terms, limit } = $search
+    var items = $files
+    renderFileSearch(&items, terms, limit, mode)
+}
+
+fn readEmbeddings(reply String, count i32) Result<texts.List, String> {
+    const decoder = agent.ReadDocument(reply) else { return .Err("no vector") }
+    const items = agent.Member(decoder, decoder.Root(), "embeddings") else {
+        return .Err("no vector")
+    }
+    if !agent.IsList(decoder, items) return .Err("no vector")
+    var vectors = texts.NewList()
+    var rows = decoder.Items(items)
+    while rows.Next(decoder) {
+        const vector = rows.Value
+        if !validEmbedding(decoder, vector) return .Err("invalid vector")
+        vectors.Append(agent.RawOf(decoder, vector))
+    }
+    if vectors.Len() != count return .Err("missing vector")
+    .Ok(vectors)
+}
+
+fn validEmbedding(decoder gojson.Decoder, vector gojson.Value) bool {
+    if !agent.IsList(decoder, vector) return false
+    var items = decoder.Items(vector)
+    while items.Next(decoder) {
+        match embeddingNumber(decoder, items.Value) {
+            Ok(_): {}
+            Err(_): { return false }
+        }
+    }
+    true
+}
+
+fn uncachedEmbeddings(
+    &files collections.Queue<foundFile>,
+    cache embeddingCache,
+    prefix String
+) own collections.Queue<embeddingFile> {
+    var pending = collections.NewQueue<embeddingFile>()
+    var visited = files.Len()
+    while visited > 0 {
+        visited -= 1
+        match files.Dequeue() {
+            Some(file): {
+                if pending.Len() < 600 &&
+                    fileEmbedding(cache, prefix, file) == "" {
+                    pending.Enqueue(embeddingFile {
+                        key = prefix + file.document.Path
+                        modified = file.modified
+                        input = embeddingFileInput(file)
+                    })
+                }
+                files.Enqueue($file)
+            }
+            None: { break }
+        }
+    }
+    $pending
+}
+
+fn embeddingFileInput(file foundFile) String {
+    if file.body == "" return agent.Quote(file.document.Name)
+    agent.Quote(file.document.Name + "\n" + shortGoalText(file.body, 4000))
+}
+
+fn fileEmbedding(cache embeddingCache, prefix String, file foundFile) String {
+    const at = cache.keys.Find(prefix + file.document.Path)
+    if at < 0 || !cache.times.Is(at, format.I64(file.modified)) return ""
+    cache.vectors.At(at)
+}
+
+fn storeEmbeddings(
+    &cache embeddingCache,
+    &batch collections.Queue<embeddingFile>,
+    vectors texts.List
+) void {
+    var index = 0
+    while index < vectors.Len() {
+        match batch.Dequeue() {
+            Some(file): { addEmbedding(&cache, file, vectors.At(index)) }
+            None: { break }
+        }
+        index += 1
+    }
+}
+
+fn addEmbedding(&cache embeddingCache, file embeddingFile, value String)
+void {
+    const at = cache.keys.Find(file.key)
+    const time = format.I64(file.modified)
+    if at >= 0 {
+        cache.times.Set(at, text.Copy(time))
+        cache.vectors.Set(at, text.Copy(value))
+        return
+    }
+    if cache.keys.Len() >= 4096 {
+        cache.keys = cache.keys.WithoutAt(0)
+        cache.times = cache.times.WithoutAt(0)
+        cache.vectors = cache.vectors.WithoutAt(0)
+    }
+    cache.keys.Append(text.Copy(file.key))
+    cache.times.Append(text.Copy(time))
+    cache.vectors.Append(text.Copy(value))
+}
+
+fn bestLexicalScore(&files collections.Queue<foundFile>) f64 {
+    var visited = files.Len()
+    var best = 0.0
+    while visited > 0 {
+        visited -= 1
+        match files.Dequeue() {
+            Some(file): {
+                if file.score > best { best = file.score }
+                files.Enqueue($file)
+            }
+            None: { break }
+        }
+    }
+    best
+}
+
+fn blendEmbeddingScores(
+    &files collections.Queue<foundFile>,
+    cache embeddingCache,
+    prefix String,
+    query String,
+    top f64
+) void {
+    const reference = agent.ReadDocument(query) else { return }
+    var visited = files.Len()
+    while visited > 0 {
+        visited -= 1
+        match files.Dequeue() {
+            Some(file): {
+                var rated = file
+                var lexical = 0.0
+                if top > 0.0 { lexical = rated.score / top }
+                const similarity = embeddingSimilarity(reference,
+                    fileEmbedding(cache, prefix, rated))
+                rated.score = similarity + 0.15 * lexical
+                files.Enqueue($rated)
+            }
+            None: { break }
+        }
+    }
+}
+
+fn embeddingSimilarity(reference gojson.Decoder, written String) f64 {
+    const candidate = agent.ReadDocument(written) else { return 0.0 }
+    var left = reference.Items(reference.Root())
+    var right = candidate.Items(candidate.Root())
+    var dot = 0.0
+    var nx = 0.0
+    var ny = 0.0
+    while left.Next(reference) {
+        if !right.Next(candidate) return 0.0
+        const x = embeddingNumber(reference, left.Value) else { return 0.0 }
+        const y = embeddingNumber(candidate, right.Value) else { return 0.0 }
+        dot += x * y
+        nx += x * x
+        ny += y * y
+    }
+    if right.Next(candidate) || nx == 0.0 || ny == 0.0 return 0.0
+    dot / (reals.Sqrt(nx) * reals.Sqrt(ny))
+}
+
+fn embeddingNumber(decoder gojson.Decoder, value gojson.Value)
+Result<f64, String> {
+    match decoder.Kind(value) {
+        Number: {}
+        _: { return .Err("not numeric") }
+    }
+    const written = agent.RawOf(decoder, value)
+    const scan = reals.Scan(written)
+    if scan.Overflow || scan.Used != text.ByteLen(written) ||
+        reals.Abs(scan.Value) > 3.402823466e38 {
+        return .Err("invalid number")
+    }
+    .Ok(scan.Value)
+}

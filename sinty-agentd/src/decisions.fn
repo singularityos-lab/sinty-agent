@@ -1,0 +1,145 @@
+package main
+
+import sinty.agent
+import std.format
+import std.text
+
+enum permission {
+    Waiting
+    Allow
+    Session
+    Deny
+}
+
+enum peerKind {
+    Trusted
+    Outsider
+    Guest
+}
+
+struct agentSession {
+    kind peerKind
+    tainted bool
+    peer String
+    owner String
+    device String
+}
+
+struct agentControl {
+    mode agent.Mode
+    stopped bool
+    background bool
+    next u32
+    waiting u32
+    risk agent.Risk
+    answer permission
+}
+
+fn newControl() agentControl {
+    agentControl {
+        mode = .Ask
+        stopped = false
+        background = false
+        next = 1
+        waiting = 0
+        risk = .Read
+        answer = .Waiting
+    }
+}
+
+fn readControl(&control agentControl, source String) void {
+    const decoder = agent.ReadDocument(source) else {
+        control.background = false
+        return
+    }
+    const enabled = agent.OptionalBool(
+        decoder, decoder.Root(), "background", false
+    )
+    control.background = match enabled {
+        Ok(value): value
+        Err(_): false
+    }
+    match agent.ModeFromConfig(source) {
+        Some(mode): { control.mode = mode }
+        None: {}
+    }
+}
+
+fn setControlMode(
+    &control agentControl,
+    mode agent.Mode,
+    trusted bool
+) bool {
+    if !trusted && agent.Rank(mode) > agent.Rank(control.mode) return false
+    control.mode = mode
+    true
+}
+
+fn controlStatus(control agentControl, target String) String {
+    var risk = ""
+    if control.waiting != 0 { risk = agent.RiskName(control.risk) }
+    const stopped = "true" if control.stopped else "false"
+    "{\"mode\":" + agent.Quote(agent.ModeName(control.mode)) +
+        ",\"stopped\":" + stopped +
+        ",\"waiting\":" + format.U64(u64.From(control.waiting)) +
+        ",\"risk\":" + agent.Quote(risk) +
+        ",\"remote\":" + agent.Quote(target) + "}"
+}
+
+fn isHarmless(name String) bool {
+    name == "agent_status" || name == "apps_list" || name == "app_intents"
+}
+
+fn sessionVerdict(
+    control agentControl,
+    session agentSession,
+    risk agent.Risk,
+    name String
+) agent.Verdict {
+    match session.kind {
+        Trusted: agent.Decide(
+            control.mode, risk, session.tainted, control.stopped
+        )
+        _: agent.DecideOutsider(
+            control.mode, risk, isHarmless(name), control.stopped
+        )
+    }
+}
+
+fn beginPermission(&control agentControl, risk agent.Risk) u32 {
+    if control.waiting != 0 return 0
+    const id = control.next
+    control.next += 1
+    control.waiting = id
+    control.risk = risk
+    control.answer = .Waiting
+    id
+}
+
+fn answerPermission(&control agentControl, id u32, answer permission) bool {
+    if id == 0 || id != control.waiting return false
+    control.answer = answer
+    true
+}
+
+fn closePermission(&control agentControl) permission {
+    control.waiting = 0
+    if control.stopped return .Deny
+    match control.answer {
+        Allow: .Allow
+        Session: .Session
+        _: .Deny
+    }
+}
+
+fn elevateSession(&session agentSession, answer permission) void {
+    match answer {
+        Session: {
+            match session.kind {
+                Outsider: { session.kind = .Trusted }
+                _: {}
+            }
+        }
+        _: {}
+    }
+}

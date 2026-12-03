@@ -6,11 +6,14 @@ The feature is off by default.
 
 ## Components
 
-- `cmd/sinty-agentd/`: session daemon. Serves MCP on
+- `sinty-agentd/`: session daemon. Serves MCP on
   `$XDG_RUNTIME_DIR/sinty-agent/mcp.sock`, owns `dev.sinty.Agent` on the session bus,
   applies the mode, asks for confirmations and writes receipts.
-- `cmd/sinty-agent/`: `sinty-agent mcp` bridges stdio to the daemon for MCP clients.
+- `sinty-agent/`: `sinty-agent mcp` bridges stdio to the daemon for MCP clients.
   The other commands change the mode, stop the agent and answer confirmations.
+- `sinty/`: command-line client.
+- `sinty-agent-bridge/`: transport between the daemon and a client running in
+  a guest environment.
 
 ## Modes
 
@@ -24,10 +27,12 @@ refuses all calls until `resume`.
 
 ## Build
 
-Zig 0.16, GLib and GIO.
+The Sinty OS recipe builds the native programs with Foundation SDK 1.0.1.
+It links GLib, GIO, libsoup, libsecret and zlib.
 
-    zig build
-    zig build test
+Run the shared policy, MCP, search and journal tests with the SDK installed.
+
+    foundationc-selfhost test core
 
 ## License
 

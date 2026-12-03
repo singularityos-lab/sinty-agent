@@ -1,0 +1,118 @@
+package main
+
+import busservice
+import dbus
+import sinty.agent
+import std.text
+
+fn sendActionSignal(
+    &bus busservice.Bus,
+    member String,
+    signature String,
+    $body own dbus.Encoder
+) void {
+    const object = agentObject()
+    var signal = dbus.NewSignal(object.Path, object.Interface, member)
+    if !signal.SetArguments(signature, $body) return
+    // A disconnected bus has nowhere to receive a signal.
+    discard bus.Send($signal)
+}
+
+fn actionPair(
+    &bus busservice.Bus,
+    member String,
+    first String,
+    second String
+) void {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.String(first)
+            body.String(second)
+            sendActionSignal(&bus, member, "ss", $body)
+        }
+        None: {}
+    }
+}
+
+fn actionStep(
+    &bus busservice.Bus,
+    who String,
+    tool String,
+    subject String
+) void {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.String(who)
+            body.String(tool)
+            body.String(subject)
+            sendActionSignal(&bus, "Step", "sss", $body)
+        }
+        None: {}
+    }
+}
+
+fn actionChange(&bus busservice.Bus, change agent.Change) void {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.Uint32(change.Id)
+            body.String(change.App)
+            body.String(change.Summary)
+            sendActionSignal(&bus, "ChangeRecorded", "uss", $body)
+        }
+        None: {}
+    }
+}
+
+fn desktopSubject(name String, args String) String {
+    if name == "dbus_call" || name == "host_run" || name == "shell_run" {
+        return ""
+    }
+    const parsed = agent.ReadDocument(args) else { return "" }
+    const fields = ["query", "url", "uri", "app", "title", "page", "key",
+        "schema", "action", "name", "output"]
+    for field in fields {
+        match argumentText(parsed, field) {
+            Some(value): {
+                if value != "" return subjectPrefix(value)
+            }
+            None: {}
+        }
+    }
+    ""
+}
+
+fn subjectPrefix(value String) String {
+    if text.ByteLen(value) <= 120 return text.Copy(value)
+    var end u64 = 120
+    while end != 0 {
+        const part = text.Slice(value, 0, end) else {
+            end -= 1
+            continue
+        }
+        return part
+    }
+    ""
+}
+
+fn pointerWireCoordinate(value i64) i32 {
+    if value < -100000 return -100000
+    if value > 100000 return 100000
+    const position = i32.From(value) else { return 0 }
+    position
+}
+
+fn actionPointer(&bus busservice.Bus, point pointerPoint, who String) void {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            body.Int32(pointerWireCoordinate(point.x))
+            body.Int32(pointerWireCoordinate(point.y))
+            body.String(who)
+            sendActionSignal(&bus, "PointerAt", "iis", $body)
+        }
+        None: {}
+    }
+}

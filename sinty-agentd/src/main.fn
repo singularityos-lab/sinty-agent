@@ -1,0 +1,459 @@
+package main
+
+import busservice
+import dbus
+import linux
+import sinty.agent
+import std.bytes
+import std.collections
+import std.io
+import std.text
+
+struct peerHeader {
+    session agentSession
+    first bool
+    awaiting bool
+    serial u64
+}
+
+struct daemonPeer {
+    fd i32
+    header peerHeader
+    frames frameBuffer
+    lines own collections.Queue<String>
+    queuedBytes u64
+}
+
+fn daemonFatal(problem String) i32 {
+    // An error cannot be reported if standard error is closed.
+    discard io.WriteStderrText("sinty-agentd: " + problem + "\n")
+    1
+}
+
+fn main() i32 {
+    if realUID() == 0 || effectiveUID() == 0 {
+        return daemonFatal("Sinty AI never runs as root")
+    }
+    startDaemon("", "")
+}
+
+fn startDaemon(testTrust String, testRemote String) i32 {
+    if !linux.IgnoreBrokenPipes() {
+        return daemonFatal("cannot ignore broken pipes")
+    }
+    const connection = openDaemonBus() else problem {
+        return daemonFatal(problem)
+    }
+    var bus = connection
+    const paths = daemonPaths() else problem { return daemonFatal(problem) }
+    const listener = openListener(paths.socket) else problem {
+        return daemonFatal(problem)
+    }
+    if !bus.Watch(listener, 16) {
+        linux.CloseDescriptor(listener)
+        return daemonFatal("cannot watch the agent socket")
+    }
+    var state = newService(paths.state)
+    var config = watchConfiguration(&bus, paths.config)
+    loadConfiguration(&state, paths.config)
+    recoverGoals(paths.state)
+    startFileTaskWatch(&bus, &state.work.files)
+    const result = runService(&bus, &state, &config,
+        listener, testTrust, testRemote)
+    if config.fd >= 0 { linux.CloseDescriptor(config.fd) }
+    linux.CloseDescriptor(listener)
+    bus.Close()
+    result
+}
+
+fn runService(
+    &bus busservice.Bus,
+    &state controlService,
+    &config configWatch,
+    listener i32,
+    testTrust String,
+    testRemote String
+) i32 {
+    var peers = collections.NewQueue<daemonPeer>()
+    var bridge = newGuestBridge()
+    var queue = newApprovals()
+    while true {
+        const wake = bus.Idle(nextDaemonWake(state, queue))
+        if wake.Ended break
+        if wake.Arrived {
+            serviceBusCall(&bus, &state, &bridge, &queue, testTrust, testRemote)
+        }
+        serviceDescriptor(&bus, &state, &peers, &config, &queue, wake.Token,
+            listener, bridge.listener, testTrust)
+        serviceApprovals(&bus, &state, &bridge, &peers, &queue)
+        serviceAppWindows(&bus, &state, &peers, &queue)
+        serviceBusTools(&bus, &state, &peers, &queue)
+        serviceWebTools(&bus, &state, &peers, &queue)
+        expireClipboardReads(&bus, &state, &peers, &queue)
+        pumpClipboardSource(&bus, &state, wake.Token)
+        checkFileTasks(&state, wake.Token)
+        serviceBackground(&state)
+    }
+    closeFileTaskWatch(&state.work.files)
+    closeBackground(&state.work)
+    closeClipboardReads(&bus, &state)
+    closeBusCalls(&state)
+    closeWebTools(&state)
+    stopClipboardSource(&bus, &state)
+    if bridge.listener >= 0 { closePeer(&bus, bridge.listener) }
+    closePeers(&bus, &peers)
+    0
+}
+
+fn serviceDescriptor(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &config configWatch,
+    &queue approvalQueue,
+    token u64,
+    listener i32,
+    guest i32,
+    testTrust String
+) void {
+    if token == 16 {
+        socketConnected(&bus, &state, &peers, listener, false, testTrust)
+        return
+    }
+    if token == 17 {
+        serviceConfiguration(&state, &config)
+        return
+    }
+    if token == 18 {
+        socketConnected(&bus, &state, &peers, guest, true, testTrust)
+        return
+    }
+    if token == clipboardSocketToken() return
+    if token >= clipboardTokenStart() {
+        serviceClipboardRead(&bus, &state, &peers, &queue, token)
+        return
+    }
+    if token > fileTaskToken() {
+        servicePeer(&bus, &state, &peers, &queue, token)
+    }
+}
+
+fn serviceBusCall(
+    &bus busservice.Bus,
+    &state controlService,
+    &bridge guestBridge,
+    &queue approvalQueue,
+    testTrust String,
+    testRemote String
+) void {
+    const message = bus.Next() else { return }
+    if message.IsCall() {
+        if isGuestRequest(message) {
+            guestRequest(&bus, &state, &bridge, &queue, $message, testTrust)
+            return
+        }
+        const response = routeControl(&bus, &state, message,
+            testTrust, testRemote)
+        bus.Answer(message, $response)
+    }
+}
+
+fn isGuestRequest(message dbus.Message) bool {
+    const object = agentObject()
+    if message.Member != "OpenGuestBridge" &&
+        message.Member != "OpenGrantedBridge" { return false }
+    match object.Route(message) {
+        Method: true
+        _: false
+    }
+}
+
+fn descriptorToken(fd i32) u64 {
+    const token = u64.From(fd) else { return 0 }
+    token + fileTaskToken() + 1
+}
+
+fn socketConnected(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    listener i32,
+    guest bool,
+    testTrust String
+) void {
+    const accepted = linux.Accept(listener) else { return }
+    const fd = accepted.Descriptor
+    const builder = bytes.NewBuilder(frameLimit()) else {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    if !bus.Watch(fd, descriptorToken(fd)) {
+        linux.CloseDescriptor(fd)
+        return
+    }
+    const serial = state.nextPeer
+    state.nextPeer += 1
+    peers.Enqueue(daemonPeer {
+        fd = fd
+        header = peerHeader {
+            session = sessionForPeer(accepted.Peer, guest, testTrust)
+            first = true
+            awaiting = false
+            serial = serial
+        }
+        frames = frameBuffer { pending = builder }
+        lines = collections.NewQueue<String>()
+        queuedBytes = 0
+    })
+}
+
+fn closePeer(&bus busservice.Bus, fd i32) void {
+    bus.Forget(fd)
+    linux.CloseDescriptor(fd)
+}
+
+fn closePeers(
+    &bus busservice.Bus,
+    &peers collections.Queue<daemonPeer>
+) void {
+    while !peers.IsEmpty() {
+        match peers.Dequeue() {
+            Some(client): { closePeer(&bus, client.fd) }
+            None: { return }
+        }
+    }
+}
+
+fn takePeer(
+    &peers collections.Queue<daemonPeer>,
+    token u64
+) Option<daemonPeer> {
+    var remaining = peers.Len()
+    while remaining > 0 {
+        match peers.Dequeue() {
+            Some(client): {
+                remaining -= 1
+                if descriptorToken(client.fd) == token return .Some(client)
+                peers.Enqueue($client)
+            }
+            None: { return .None }
+        }
+    }
+    .None
+}
+
+fn servicePeer(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    token u64
+) void {
+    match takePeer(&peers, token) {
+        Some(client): {
+            var peer = client
+            if peerRead(&peer) && runPeerLines(&bus, &state, &queue, &peer) {
+                peers.Enqueue($peer)
+            } else {
+                cancelPeerApproval(&queue, peer.header.serial)
+                disconnectPeer(&bus, &state, peer)
+            }
+        }
+        None: {}
+    }
+}
+
+fn disconnectPeer(
+    &bus busservice.Bus,
+    &state controlService,
+    peer daemonPeer
+) void {
+    if peer.header.session.device != "" && state.remoteCount > 0 {
+        state.remoteCount -= 1
+        if state.remoteCount == 0 {
+            state.remote = ""
+            remoteSignal(&bus, "")
+        }
+    }
+    cancelClipboardRead(&bus, &state, peer.header.serial)
+    cancelPeerBusCalls(&state, peer.header.serial)
+    cancelPeerWebTools(&state, peer.header.serial)
+    closePeer(&bus, peer.fd)
+}
+
+fn peerRead(&peer daemonPeer) bool {
+    const fd = peer.fd
+    const chunk = linux.ReadSome(fd, 65536) else { return false }
+    const count = chunk.Len() else { return false }
+    if count == 0 return false
+    const held = peer.frames.pending.Len() else { return false }
+    if held + count + peer.queuedBytes > frameLimit() return false
+    var batch = collections.NewQueue<String>()
+    const parsed = feedFrames(&peer.frames, fd, chunk, count,
+        fn(line) capture(&batch) {
+            batch.Enqueue(text.Copy(line))
+            .None
+        })
+    if !parsed return false
+    while !batch.IsEmpty() {
+        match batch.Dequeue() {
+            Some(line): {
+                peer.queuedBytes += text.ByteLen(line) + 1
+                peer.lines.Enqueue($line)
+            }
+            None: { break }
+        }
+    }
+    true
+}
+
+fn runPeerLines(
+    &bus busservice.Bus,
+    &state controlService,
+    &queue approvalQueue,
+    &peer daemonPeer
+) bool {
+    while !peer.header.awaiting && !peer.lines.IsEmpty() {
+        match peer.lines.Dequeue() {
+            Some(line): {
+                peer.queuedBytes -= text.ByteLen(line) + 1
+                const fd = peer.fd
+                const response = handlePeerLine(&bus, &state, &queue,
+                    &peer.header, fd, line)
+                match response {
+                    Some(answer): {
+                        if !sendReply(fd, answer) return false
+                    }
+                    None: {}
+                }
+            }
+            None: { break }
+        }
+    }
+    true
+}
+
+fn handlePeerLine(
+    &bus busservice.Bus,
+    &state controlService,
+    &queue approvalQueue,
+    &header peerHeader,
+    fd i32,
+    line String
+) Option<String> {
+    if header.first {
+        header.first = false
+        if text.StartsWith(line, "token ") {
+            startGrantedPeer(&state, &header.session, line)
+            if header.session.device != "" {
+                remoteSignal(&bus, state.remote)
+            }
+            return .None
+        }
+    }
+    match agent.DecodeLine(line) {
+        Reply(answer): .Some(answer)
+        Ignore: .None
+        Tool(tool): {
+            const response = dispatchTool(&bus, &state, &queue,
+                &header, fd, tool.Id, tool.Name, tool.Arguments)
+            match response {
+                Some(outcome): .Some(agent.ToolReply(tool.Id, outcome))
+                None: .None
+            }
+        }
+    }
+}
+
+fn finishToolPermission(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    tool toolPermission,
+    answer permission
+) void {
+    match takePeer(&peers, descriptorToken(tool.fd)) {
+        Some(found): {
+            var peer = found
+            if peer.header.serial != tool.peer {
+                peers.Enqueue($peer)
+                return
+            }
+            peer.header.awaiting = false
+            elevateSession(&peer.header.session, answer)
+            const result = resolveToolPermission(&bus, &state, tool, answer)
+            match result {
+                Some(outcome): {
+                    sendDeferredReply(&bus, &state, &peers, &queue,
+                        $peer, tool, outcome)
+                }
+                None: {
+                    peer.header.awaiting = true
+                    peers.Enqueue($peer)
+                }
+            }
+        }
+        None: {}
+    }
+}
+
+fn finishDeferredTool(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    tool toolPermission,
+    outcome agent.Outcome
+) void {
+    match takePeer(&peers, descriptorToken(tool.fd)) {
+        Some(found): {
+            if found.header.serial == tool.peer {
+                sendDeferredReply(&bus, &state, &peers, &queue, $found,
+                    tool, outcome)
+            } else {
+                peers.Enqueue($found)
+            }
+        }
+        None: {}
+    }
+}
+
+fn sendDeferredReply(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $found daemonPeer,
+    tool toolPermission,
+    outcome agent.Outcome
+) void {
+    var peer = found
+    peer.header.awaiting = false
+    taintAfterTool(&peer.header.session, tool.name, tool.risk, tool.args,
+        outcome)
+    if sendReply(peer.fd, agent.ToolReply(tool.id, outcome)) &&
+        runPeerLines(&bus, &state, &queue, &peer) {
+        peers.Enqueue($peer)
+    } else {
+        cancelPeerApproval(&queue, peer.header.serial)
+        disconnectPeer(&bus, &state, peer)
+    }
+}
+
+fn startGrantedPeer(
+    &state controlService,
+    &session agentSession,
+    line String
+) void {
+    match redeemGrant(state.grants, controlClock(), line) {
+        Some(issued): {
+            acceptGrant(&session, issued)
+            if session.device != "" {
+                state.remoteCount += 1
+                state.remote = text.Copy(session.device)
+            }
+        }
+        None: {}
+    }
+}

@@ -1,0 +1,156 @@
+package main
+
+import gojson
+import sinty.agent
+import std.format
+import std.text
+import texts
+
+fn webImageOutcome(query String, images texts.List) agent.Outcome {
+    if images.Len() == 0 {
+        return agent.Failure("no pictures found for these words: " +
+            "try other words")
+    }
+    const note = "Save one with web_download (image is the full picture), " +
+        "then use the saved path: wallpaper_set, clipboard_set with file, " +
+        "or an application intent. Pictures from the web may be under " +
+        "copyright; the Wikimedia ones are freely licensed."
+    agent.Done("{\"query\":" + agent.Quote(query) + ",\"images\":" +
+        workList(images) + ",\"note\":" + agent.Quote(note) + "}")
+}
+
+fn duckWebImageLanding(escaped String) String {
+    "https://duckduckgo.com/?q=" + escaped + "&iax=images&ia=images"
+}
+
+fn duckWebImageEndpoint(escaped String, token String) String {
+    "https://duckduckgo.com/i.js?l=wt-wt&o=json&q=" +
+        escaped + "&vqd=" + token + "&f=,,,,,&p=1"
+}
+
+fn readDuckWebImages(&images texts.List, reply webReply, limit i32) void {
+    const data = agent.ReadDocument(texts.MadeValid(reply.body)) else {
+        return
+    }
+    const results = agent.Member(data, data.Root(), "results") else {
+        return
+    }
+    if !agent.IsList(data, results) return
+    var items = data.Items(results)
+    while images.Len() < limit && items.Next(data) {
+        appendDuckImage(&images, data, items.Value)
+    }
+}
+
+fn duckImageToken(page String) String {
+    match searchBetween(page, "vqd=\"", "\"") {
+        Some(value): { return value }
+        None: {}
+    }
+    match searchBetween(page, "vqd='", "'") {
+        Some(value): { return value }
+        None: {}
+    }
+    match searchBetween(page, "vqd=", "&") {
+        Some(value): value
+        None: ""
+    }
+}
+
+fn searchBetween(source String, open String, close String) Option<String> {
+    const size = text.ByteLen(source)
+    const at = searchMarkup(source, 0, open)
+    if at == size return .None
+    const start = at + text.ByteLen(open)
+    const end = searchMarkup(source, start, close)
+    if end == size return .None
+    .Some(texts.Slice(source, start, end))
+}
+
+fn imageMember(data gojson.Decoder, row gojson.Value, key String) String {
+    const item = agent.Member(data, row, key) else { return "" }
+    const value = agent.TextOf(data, item) else { return "" }
+    value
+}
+
+fn imageDimension(data gojson.Decoder, row gojson.Value, key String) i64 {
+    const item = agent.Member(data, row, key) else { return 0 }
+    const value = agent.IntegerOf(data, item) else { return 0 }
+    value
+}
+
+fn appendDuckImage(
+    &images texts.List,
+    data gojson.Decoder,
+    row gojson.Value
+) void {
+    const url = agent.Member(data, row, "image") else { return }
+    const image = agent.TextOf(data, url) else { return }
+    const result = imageSearchResult(
+        data, row, .Web, imageMember(data, row, "title"), image)
+    images.Append($result)
+}
+
+fn commonsWebImageEndpoint(escaped String, limit i32) String {
+    "https://commons.wikimedia.org/w/api.php?action=query" +
+        "&format=json&generator=search&gsrnamespace=6&gsrlimit=" +
+        format.I32(limit) + "&gsrsearch=" + escaped +
+        "&prop=imageinfo&iiprop=url%7Csize%7Cmime&iiurlwidth=400"
+}
+
+fn readCommonsWebImages(&images texts.List, reply webReply, limit i32) void {
+    const decoder = agent.ReadDocument(texts.MadeValid(reply.body)) else {
+        return
+    }
+    const query = agent.Member(decoder, decoder.Root(), "query") else {
+        return
+    }
+    const pages = agent.Member(decoder, query, "pages") else { return }
+    if !agent.IsObject(decoder, pages) return
+    var entries = decoder.Members(pages)
+    while images.Len() < limit && entries.Next(decoder) {
+        appendCommonsImage(&images, decoder, entries.Value)
+    }
+}
+
+fn appendCommonsImage(
+    &images texts.List,
+    data gojson.Decoder,
+    page gojson.Value
+) void {
+    const info = agent.Member(data, page, "imageinfo") else { return }
+    if !agent.IsList(data, info) return
+    var items = data.Items(info)
+    if !items.Next(data) return
+    const row = items.Value
+    if !text.StartsWith(imageMember(data, row, "mime"), "image/") return
+    const result = imageSearchResult(data, row, .Commons,
+        imageMember(data, page, "title"), imageMember(data, row, "url"))
+    images.Append($result)
+}
+
+enum imageProvider {
+    Web
+    Commons
+}
+
+fn imageSearchResult(
+    data gojson.Decoder,
+    row gojson.Value,
+    provider imageProvider,
+    title String,
+    image String
+) String {
+    const fields = match provider {
+        Web: "thumbnail|url|web"
+        Commons: "thumburl|descriptionurl|Wikimedia Commons, free licence"
+    }
+    const keys = texts.Split(fields, 124)
+    "{\"title\":" + agent.Quote(title) + ",\"image\":" +
+        agent.Quote(image) + ",\"thumbnail\":" +
+        agent.Quote(imageMember(data, row, keys.At(0))) + ",\"page\":" +
+        agent.Quote(imageMember(data, row, keys.At(1))) + ",\"width\":" +
+        format.I64(imageDimension(data, row, "width")) + ",\"height\":" +
+        format.I64(imageDimension(data, row, "height")) + ",\"source\":" +
+        agent.Quote(keys.At(2)) + "}"
+}

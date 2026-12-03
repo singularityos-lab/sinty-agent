@@ -1,0 +1,175 @@
+package main
+
+import gojson
+import sinty.agent
+import sinty.relay
+import std.bytes
+import std.format
+import std.io
+import std.text
+
+struct httpHeader {
+    name String
+    value String
+}
+
+// GLib error record returned through a GError **.
+struct NativeFailure {
+    // Identifies the error domain.
+    Domain u32
+    // Identifies the failure within its domain.
+    Code i32
+    // Points to the display message until the error is freed.
+    Message *const u8
+}
+
+// Holds the optional error pointer assigned by GLib.
+struct FailureSlot {
+    // Owns the error when the call fills it.
+    Error *NativeFailure
+}
+
+extern c fn soupSession() *void as soup_session_new
+extern c fn soupTimeout(session *void, seconds u32) void
+as soup_session_set_timeout
+extern c fn soupMessage(method *const u8, uri *const u8) *void
+as soup_message_new
+extern c fn soupHeaders(message *void) *void as soup_message_get_request_headers
+extern c fn soupAddHeader(
+    headers *void,
+    key *const u8,
+    value *const u8
+) void as soup_message_headers_append
+extern c fn soupBody(
+    message *void,
+    kind *const u8,
+    body *void
+) void as soup_message_set_request_body_from_bytes
+extern c fn soupSend(
+    session *void,
+    message *void,
+    cancel *void,
+    &errorOut FailureSlot
+) *void as soup_session_send_and_read
+extern c fn soupStatus(message *void) u32 as soup_message_get_status
+extern c fn releaseObject(object *void) void as g_object_unref
+extern c fn releaseFailure(problem *NativeFailure) void as g_error_free
+extern c fn makeBytes(data *const u8, length usize) *void as g_bytes_new
+extern c fn bytesData(data *void, &length usize) *const u8 as g_bytes_get_data
+extern c fn releaseBytes(data *void) void as g_bytes_unref
+
+fn modelTimeout(url String) u32 {
+    var host = text.Copy(url)
+    match text.Find(url, "://") {
+        Some(start): {
+            const rest = text.Slice(url, start + 3, text.ByteLen(url))
+            else { return 300 }
+            host = rest
+        }
+        None: {}
+    }
+    if text.StartsWith(host, "127.") || text.StartsWith(host, "localhost") ||
+        text.StartsWith(host, "[::1]") {
+        return 1800
+    }
+    300
+}
+
+fn providerPost(
+    url String,
+    body String,
+    headers [httpHeader]
+) Result<own gojson.Decoder, String> {
+    // SAFETY: the session and message stay live through the synchronous send.
+    unsafe {
+        const uri = terminated(url)
+        if isNull(uri) return .Err("out of memory")
+        const message = soupMessage(cString("POST"), uri)
+        freeText(uri)
+        if isNull(message) return .Err("the provider did not answer")
+        const session = soupSession()
+        soupTimeout(session, modelTimeout(url))
+        const response = sendModelRequest(session, message, body, headers)
+        releaseObject(message)
+        releaseObject(session)
+        return response
+    }
+}
+
+fn sendModelRequest(
+    session *void,
+    message *void,
+    body String,
+    headers [httpHeader]
+) Result<own gojson.Decoder, String> {
+    // SAFETY: libsoup copies header strings and owns references to body bytes.
+    unsafe {
+        const destination = soupHeaders(message)
+        for header in headers {
+            const name = terminated(header.name)
+            const value = terminated(header.value)
+            if !isNull(name) && !isNull(value) {
+                soupAddHeader(destination, name, value)
+            }
+            freeText(name)
+            freeText(value)
+        }
+        const input = terminated(body)
+        if isNull(input) return .Err("out of memory")
+        const payload = makeBytes(input, len(body))
+        freeText(input)
+        soupBody(message, cString("application/json"), payload)
+        releaseBytes(payload)
+        var problem = FailureSlot { Error = null<*NativeFailure>() }
+        const reply = soupSend(session, message, null<*void>(), &problem)
+        if isNull(reply) {
+            reportModelFailure(problem)
+            return .Err("the provider did not answer")
+        }
+        const result = decodeModelReply(soupStatus(message), reply)
+        releaseBytes(reply)
+        return result
+    }
+}
+
+fn modelStderr(value String) void {
+    // Reporting a failure to a closed standard stream is best effort.
+    discard io.WriteStderrText(value)
+}
+
+fn reportModelFailure(slot FailureSlot) void {
+    // SAFETY: error message is borrowed only while its GError lives.
+    unsafe {
+        if isNull(slot.Error) return
+        const message = (*slot.Error).Message
+        modelStderr("sinty: ")
+        discard relay.Write(2, message, relay.Length(message))
+        modelStderr("\n")
+        releaseFailure(slot.Error)
+    }
+}
+
+fn decodeModelReply(
+    status u32,
+    reply *void
+) Result<own gojson.Decoder, String> {
+    // SAFETY: GBytes owns size bytes for the duration of this call.
+    unsafe {
+        var length usize = 0
+        const data = bytesData(reply, &length)
+        if status < 200 || status >= 300 {
+            modelStderr("sinty: HTTP " + format.U64(u64.From(status)) + ": ")
+            if length > 0 {
+                discard relay.Write(2, data, 400 if length > 400 else length)
+            }
+            modelStderr("\n")
+            return .Err("the provider did not answer")
+        }
+        const bad = "the provider sent an answer this version cannot read"
+        const body = bytes.CopyFromRaw(data, u64.From(length))
+        else { return .Err(bad) }
+        const source = body.Text() else { return .Err(bad) }
+        const decoder = agent.ReadDocument(source) else { return .Err(bad) }
+        return .Ok(decoder)
+    }
+}

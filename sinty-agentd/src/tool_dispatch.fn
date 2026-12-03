@@ -1,0 +1,467 @@
+package main
+
+import busservice
+import gojson
+import sinty.agent
+import std.text
+
+fn argumentText(decoder gojson.Decoder, field String) Option<String> {
+    const value = agent.Member(decoder, decoder.Root(), field) else {
+        return .None
+    }
+    const written = agent.TextOf(decoder, value) else { return .None }
+    .Some(written)
+}
+
+fn requiredText(decoder gojson.Decoder, field String) Result<String, String> {
+    match argumentText(decoder, field) {
+        Some(value): .Ok(value)
+        None: .Err("missing " + field)
+    }
+}
+
+fn settingArguments(args gojson.Decoder, name String)
+Result<settingKey, String> {
+    const schema = requiredText(args, "schema") else problem {
+        return .Err(problem)
+    }
+    const path = match argumentText(args, "path") {
+        Some(value): value
+        None: ""
+    }
+    match argumentText(args, "key") {
+        Some(key): .Ok(settingKey { schema = schema path = path key = key })
+        None: {
+            if name == "settings_set" return .Err("missing key")
+            return .Ok(settingKey { schema = schema path = path key = "" })
+        }
+    }
+}
+
+fn settingsTool(
+    &journal agent.Journal,
+    name String,
+    args gojson.Decoder
+) toolResult {
+    const key = settingArguments(args, name) else problem {
+        return justTool(agent.Failure(problem))
+    }
+    if name == "settings_get" {
+        var fixed = key
+        fixed.path = ""
+        const list = match argumentText(args, "key") {
+            Some(_): false
+            None: true
+        }
+        return justTool(readSetting(fixed, list))
+    }
+    const value = requiredText(args, "value") else problem {
+        return justTool(agent.Failure(problem))
+    }
+    const before = readSetting(key, false)
+    const result = writeSetting(key, value)
+    if result.Failed || before.Failed return justTool(result)
+    const id = addSettingsChange(&journal, key, value, before.Text)
+    toolResult { outcome = result change = id }
+}
+
+fn addSettingsChange(
+    &journal agent.Journal,
+    name settingKey,
+    after String,
+    old String
+) u32 {
+    const now = realClock() / 1000000
+    const summary = name.schema + " " + name.key + " to " + after
+    var change = agent.NewChange(now, "settings_set", summary, .Setting, old)
+    change.Schema = text.Copy(name.schema)
+    change.Key = text.Copy(name.key)
+    change.Path = text.Copy(name.path)
+    journal.Add($change)
+}
+
+fn requestedUndo(args gojson.Decoder) u32 {
+    const token = agent.Member(args, args.Root(), "id") else { return 0 }
+    const number = agent.IntegerOf(args, token) else { return 0 }
+    if number <= 0 return 0
+    const id = u32.From(number) else { return 4294967295 }
+    id
+}
+
+struct toolResult {
+    outcome agent.Outcome
+    change u32
+}
+
+fn justTool(outcome agent.Outcome) toolResult {
+    toolResult { outcome = copyOutcome(outcome) change = 0 }
+}
+
+fn undoTool(&journal agent.Journal, args gojson.Decoder) toolResult {
+    const result = resolveUndo(&journal, requestedUndo(args))
+    if result.instruction != "" {
+        return justTool(agent.Done(
+                "This change is undone by an intent: do it now. " +
+                result.instruction))
+    }
+    justTool(result.outcome)
+}
+
+fn runDesktopTool(
+    &state controlService,
+    name String,
+    args String
+) toolResult {
+    if name == "agent_status" {
+        return justTool(agent.Done(controlStatus(state.control, state.remote)))
+    }
+    if name == "changes_list" {
+        return justTool(agent.Done(state.journal.ListJson()))
+    }
+    if isWindowRead(name) return justTool(readDisplay(&state.display, name))
+    if name == "pointer" || name == "keyboard" || name == "ui_act" {
+        return justTool(runDesktopInput(&state, name, args))
+    }
+    const parsed = agent.ReadDocument(args) else {
+        return justTool(agent.Failure("invalid arguments"))
+    }
+    runParsedTool(&state, name, parsed)
+}
+
+fn runParsedTool(&state controlService, name String, parsed gojson.Decoder)
+toolResult {
+    if name == "system_info" return justTool(systemInfo(&state.display))
+    if name == "screen_capture" {
+        return justTool(applyDisplayCapture(&state.display, parsed))
+    }
+    if isWindowAction(name) {
+        return justTool(applyDisplayWindow(&state.display, name, parsed))
+    }
+    runParsedWorkTool(&state, name, parsed)
+}
+
+fn runParsedWorkTool(&state controlService, name String, parsed gojson.Decoder)
+toolResult {
+    if taskTool(name) return justTool(runTaskTool(state, name, parsed))
+    if planTool(name) {
+        return justTool(runPlanTool(state.directory, name, parsed))
+    }
+    if goalTool(name) {
+        return justTool(runGoalTool(state.directory, name, parsed))
+    }
+    if name == "notify" return justTool(sendNotification(parsed))
+    if guideTool(name) return justTool(runGuideTool(name, parsed))
+    if name == "conversations" {
+        return justTool(conversations(state.directory, parsed))
+    }
+    runParsedDesktopTool(&state.journal, name, parsed)
+}
+
+fn runDesktopInput(&state controlService, name String, args String)
+agent.Outcome {
+    if state.control.waiting != 0 {
+        return agent.Failure(
+            "a confirmation is open: only the user can answer it")
+    }
+    const parsed = agent.ReadDocument(args) else {
+        return agent.Failure("invalid arguments")
+    }
+    if name == "pointer" return applyDisplayPointer(&state.display, parsed)
+    if name == "ui_act" return uiAct(&state.display, parsed)
+    applyDisplayKeyboard(&state.display, parsed)
+}
+
+fn runParsedDesktopTool(
+    &journal agent.Journal,
+    name String,
+    parsed gojson.Decoder
+) toolResult {
+    if name == "change_undo" return undoTool(&journal, parsed)
+    if name == "wallpaper_set" return setWallpaper(&journal, parsed)
+    if name == "app_intents" || name == "app_context" {
+        return appReadTool(name, parsed)
+    }
+    if name == "app_invoke" return invokeAppTool(&journal, parsed)
+    if name == "app_action" return justTool(appGtkAction(parsed))
+    if isLaunchTool(name) return justTool(launchTool(name, parsed))
+    if isProfilesTool(name) {
+        return profilesTool(&journal, name, parsed)
+    }
+    runSettingsTool(&journal, name, parsed)
+}
+
+fn runSettingsTool(
+    &journal agent.Journal,
+    name String,
+    parsed gojson.Decoder
+) toolResult {
+    if name == "settings_schemas" return justTool(settingsSchemas(parsed))
+    if name == "app_settings" return justTool(appSettings(parsed))
+    if indexedTool(name) { return indexedSettings(&journal, name, parsed) }
+    settingsTool(&journal, name, parsed)
+}
+
+fn desktopTool(name String) bool {
+    name == "agent_status" || name == "changes_list" ||
+        name == "change_undo" || name == "settings_get" ||
+        name == "settings_set" || isProfilesTool(name) ||
+        name == "app_intents" || name == "app_context" ||
+        name == "app_invoke" || name == "app_action" || isLaunchTool(name) ||
+        isWindowRead(name) || isWindowAction(name) || name == "app_open" ||
+        name == "pointer" || name == "keyboard" || name == "clipboard_get" ||
+        name == "clipboard_set" || name == "screen_capture" ||
+        name == "ui_tree" || name == "ui_act" || indexedTool(name) ||
+        name == "settings_schemas" || name == "app_settings" ||
+        taskTool(name) || planTool(name) || goalTool(name) ||
+        name == "notify" || name == "files_search" || guideTool(name) ||
+        name == "conversations" || name == "system_info" ||
+        name == "services_list" || name == "wallpaper_set" ||
+        deferredBusTool(name) || webTool(name)
+}
+
+fn completeTool(
+    &bus busservice.Bus,
+    &state controlService,
+    name String,
+    args String,
+    verdict String,
+    owner String,
+    result toolResult
+) agent.Outcome {
+    if result.change != 0 {
+        match state.journal.Get(result.change) {
+            Ok(change): { actionChange(&bus, change) }
+            Err(_): {}
+        }
+    }
+    const outcome = toolDelivery(&bus, name, owner, args, result.outcome)
+    receipt(state.receipts, name, args, verdict, outcome, result.change)
+    actionPair(&bus, "ActionDone", name, verdict)
+    if result.change == 0 return outcome
+    agent.Done(outcome.Text + "\nchange " + changeId(result.change) +
+        ": the user can undo it, or call change_undo with this id")
+}
+
+fn toolDelivery(
+    &bus busservice.Bus,
+    name String,
+    owner String,
+    args String,
+    outcome agent.Outcome
+) agent.Outcome {
+    if name == "app_invoke" {
+        return deliverIntent(&bus, owner, args, outcome)
+    }
+    copyOutcome(outcome)
+}
+
+fn toolRisk(name String, args String, base agent.Risk)
+Result<agent.Risk, String> {
+    if name == "app_invoke" return declaredIntentRisk(args)
+    if name == "devices" return deviceToolRisk(args)
+    .Ok(base)
+}
+
+fn dispatchTool(
+    &bus busservice.Bus,
+    &state controlService,
+    &queue approvalQueue,
+    &header peerHeader,
+    fd i32,
+    id String,
+    name String,
+    args String
+) Option<agent.Outcome> {
+    if !desktopTool(name) return .Some(agent.Failure("tool unavailable"))
+    const tool = agent.FindTool(name) else {
+        return .Some(agent.Failure("unknown tool"))
+    }
+    const risk = toolRisk(name, args, tool.Risk) else problem {
+        const failed = agent.Failure(problem)
+        receipt(state.receipts, name, args, "refuse", failed, 0)
+        return .Some(failed)
+    }
+    if name == "host_run" && hostCommandEscalates(args) {
+        return .Some(agent.Failure(hostPrivilegeError()))
+    }
+    if !isHarmless(name) {
+        actionPair(&bus, "Working", header.session.peer, name)
+    }
+    actionStep(&bus, header.session.peer, name, desktopSubject(name, args))
+    const request = toolPermission {
+        fd = fd peer = header.serial id = text.Copy(id)
+        name = text.Copy(name) args = text.Copy(args)
+        owner = text.Copy(header.session.owner)
+        label = text.Copy(header.session.peer)
+        prompt = "" risk = risk
+    }
+    runToolVerdict(&bus, &state, &queue, &header, request)
+}
+
+fn runToolVerdict(
+    &bus busservice.Bus,
+    &state controlService,
+    &queue approvalQueue,
+    &header peerHeader,
+    request toolPermission
+) Option<agent.Outcome> {
+    match sessionVerdict(state.control, header.session,
+        request.risk, request.name) {
+        Run: {
+            const result = executeTool(&bus, &state, request, "run")
+            match result {
+                Some(outcome): {
+                    taintAfterTool(&header.session, request.name,
+                        request.risk, request.args, outcome)
+                    return .Some(outcome)
+                }
+                None: {
+                    header.awaiting = true
+                    return .None
+                }
+            }
+        }
+        Refuse: .Some(completeTool(&bus, &state, request.name,
+                request.args, "refuse", "",
+                justTool(agent.Failure("refused by the current mode"))))
+        Confirm: {
+            var pending = copyToolPermission(request)
+            pending.prompt = toolPrompt(header.session.peer,
+                request.name, request.args)
+            queue.waiting.Enqueue(.Tool($pending))
+            header.awaiting = true
+            return .None
+        }
+    }
+}
+
+fn copyToolPermission(tool toolPermission) toolPermission {
+    toolPermission {
+        fd = tool.fd peer = tool.peer id = text.Copy(tool.id)
+        name = text.Copy(tool.name) args = text.Copy(tool.args)
+        owner = text.Copy(tool.owner) label = text.Copy(tool.label)
+        prompt = text.Copy(tool.prompt)
+        risk = tool.risk
+    }
+}
+
+fn resolveToolPermission(
+    &bus busservice.Bus,
+    &state controlService,
+    tool toolPermission,
+    answer permission
+) Option<agent.Outcome> {
+    match answer {
+        Allow: executeTool(&bus, &state, tool, "confirmed")
+        Session: executeTool(&bus, &state, tool, "confirmed")
+        _: .Some(completeTool(&bus, &state, tool.name, tool.args, "denied", "",
+                justTool(agent.Failure("the user did not allow this"))))
+    }
+}
+
+fn executeTool(
+    &bus busservice.Bus,
+    &state controlService,
+    tool toolPermission,
+    verdict String
+) Option<agent.Outcome> {
+    if deferredBusTool(tool.name) {
+        return executeBusTool(&bus, &state, tool, verdict)
+    }
+    if tool.name == "files_search" {
+        // SAFETY: the initial search has no native slot to release.
+        unsafe {
+            return executeWebProgress(&bus, &state, tool, verdict,
+                null<*void>(), planFileSearch(tool))
+        }
+    }
+    if webTool(tool.name) || remoteWallpaper(tool) {
+        return executeWebTool(&bus, &state, tool, verdict)
+    }
+    if tool.name == "app_open" {
+        match startAppWindow(&state, tool, verdict) {
+            Ok: { return .None }
+            Err(failure): {
+                return .Some(completeTool(&bus, &state, tool.name,
+                        tool.args, verdict, tool.owner, justTool(failure)))
+            }
+        }
+    }
+    if tool.name == "clipboard_get" {
+        return executeClipboardRead(&bus, &state, tool, verdict)
+    }
+    if tool.name == "clipboard_set" {
+        const outcome = clipboardSet(&bus, &state, tool.args)
+        return .Some(completeTool(&bus, &state, tool.name, tool.args, verdict,
+                tool.owner, justTool(outcome)))
+    }
+    const result = runDesktopTool(&state, tool.name, tool.args)
+    if tool.name == "pointer" {
+        const at = replace state.display.pointerAt with .None
+        match at {
+            Some(point): { actionPointer(&bus, point, tool.label) }
+            None: {}
+        }
+    }
+    .Some(completeTool(&bus, &state, tool.name, tool.args, verdict,
+            tool.owner, result))
+}
+
+fn executeBusTool(
+    &bus busservice.Bus,
+    &state controlService,
+    tool toolPermission,
+    verdict String
+) Option<agent.Outcome> {
+    match startBusTool(&state, tool, verdict) {
+        Ok: .None
+        Err(why): .Some(completeTool(&bus, &state, tool.name,
+                tool.args, verdict, tool.owner, justTool(agent.Failure(why))))
+    }
+}
+
+fn executeClipboardRead(
+    &bus busservice.Bus,
+    &state controlService,
+    tool toolPermission,
+    verdict String
+) Option<agent.Outcome> {
+    const started = startClipboardRead(&bus, &state, tool, verdict)
+    const output = started else why {
+        return .Some(completeTool(&bus, &state, tool.name, tool.args,
+                verdict, tool.owner, justTool(agent.Failure(why))))
+    }
+    match output {
+        Some(outcome): .Some(completeTool(&bus, &state, tool.name, tool.args,
+                verdict, tool.owner, justTool(outcome)))
+        None: .None
+    }
+}
+
+fn copyOutcome(value agent.Outcome) agent.Outcome {
+    agent.Outcome {
+        Text = text.Copy(value.Text)
+        Failed = value.Failed
+        Image = text.Copy(value.Image)
+    }
+}
+
+fn taintAfterTool(
+    &session agentSession,
+    name String,
+    risk agent.Risk,
+    args String,
+    outcome agent.Outcome
+) void {
+    if outcome.Failed return
+    if name == "app_context" || name == "windows_list" ||
+        name == "files_search" || name == "conversations" ||
+        name == "clipboard_get" || name == "screen_capture" ||
+        name == "web_read" || name == "web_search" || name == "web_images" ||
+        name == "ui_tree" || name == "dbus_call" || name == "shell_run" ||
+        name == "host_run" ||
+        (name == "devices" && deviceOutside(args)) ||
+        (name == "app_invoke" && agent.RiskName(risk) == "read") {
+        session.tainted = true
+    }
+}

@@ -1,0 +1,199 @@
+package main
+
+import sinty.agent
+import std.collections
+import std.env
+import std.format
+import std.parse
+import std.text
+import texts
+
+struct backgroundJob {
+    id String
+    title String
+    goal bool
+    child backgroundChild
+}
+
+struct backgroundWork {
+    running own collections.Queue<backgroundJob>
+    files fileTaskWatch
+    resumed texts.List
+    started i64
+    nextTick i64
+    interval i64
+    pause i64
+    limit i64
+}
+
+fn newBackground() backgroundWork {
+    const fast = env.Get("SINTY_AGENT_TICK")
+    const test = match fast {
+        Ok(_): true
+        Err(_): false
+    }
+    const interval i64 = 2000000 if test else 60000000
+    const pause i64 = 1 if test else 15
+    backgroundWork {
+        running = collections.NewQueue<backgroundJob>()
+        files = newFileTaskWatch()
+        resumed = texts.NewList()
+        started = goalNow()
+        nextTick = controlClock() + interval
+        interval = interval pause = pause limit = backgroundLimit()
+    }
+}
+
+fn backgroundLimit() i64 {
+    const value = env.Get("SINTY_AGENT_JOB_LIMIT") else { return 10800 }
+    const parsed = match value {
+        Some(raw): parse.I64(raw)
+        None: .Ok(10800)
+    }
+    const seconds = parsed else { return 10800 }
+    seconds
+}
+
+fn backgroundWake(state backgroundWork) i64 {
+    if !state.running.IsEmpty() return 25
+    const left = state.nextTick - controlClock()
+    if left <= 0 return 0
+    (left + 999) / 1000
+}
+
+fn serviceBackground(&state controlService) void {
+    const now = controlClock()
+    reapBackground(&state, now)
+    if now < state.work.nextTick return
+    state.work.nextTick = now + state.work.interval
+    const tasks = readWorkFile(taskDirectory() + "/tasks.json", "[]")
+    refreshFileTasks(&state.work.files, tasks)
+    if state.control.stopped return
+    tickGoals(&state)
+    if !state.control.background return
+    tickTasks(&state, tasks)
+    tickPlans(&state)
+}
+
+fn reapBackground(&state controlService, now i64) void {
+    var count = state.work.running.Len()
+    while count > 0 {
+        count -= 1
+        match state.work.running.Dequeue() {
+            Some(row): {
+                var job = row
+                stopBackgroundChild(&job.child, state.control.stopped, now,
+                    state.work.limit)
+                match childExit(&job.child, state.work.limit) {
+                    None: { state.work.running.Enqueue($job) }
+                    Some(result): {
+                        finishBackground(&state, job.id, job.title,
+                            job.goal, result)
+                    }
+                }
+            }
+            None: { break }
+        }
+    }
+}
+
+fn closeBackground(&work backgroundWork) void {
+    while true {
+        match work.running.Dequeue() {
+            Some(row): {
+                var job = row
+                closeBackgroundChild(&job.child)
+            }
+            None: { break }
+        }
+    }
+}
+
+fn backgroundRunning(&work backgroundWork, id String) bool {
+    var count = work.running.Len()
+    var found = false
+    while count > 0 {
+        count -= 1
+        match work.running.Dequeue() {
+            Some(job): {
+                if job.id == id { found = true }
+                work.running.Enqueue($job)
+            }
+            None: { break }
+        }
+    }
+    found
+}
+
+fn launchBackground(
+    &state controlService,
+    id String,
+    title String,
+    prompt String,
+    forGoal bool
+) void {
+    if state.control.stopped || backgroundRunning(&state.work, id) return
+    var token = ""
+    match issueGrant(&state.grants, controlClock(), "", "") {
+        Ok(value): {
+            labelGrant(&state.grants, value, "Background task " + title)
+            token = value
+        }
+        Err(_): {}
+    }
+    const args = backgroundArguments(id, prompt, forGoal)
+    const child = startBackgroundChild(args, token) else why {
+        finishBackground(&state, id, title, forGoal,
+            backgroundExit { ok = false counts = true output = why })
+        return
+    }
+    var job = backgroundJob {
+        id = text.Copy(id) title = text.Copy(title) goal = forGoal child = child
+    }
+    state.work.running.Enqueue($job)
+}
+
+fn finishBackground(
+    &state controlService,
+    id String,
+    title String,
+    forGoal bool,
+    result backgroundExit
+) void {
+    if forGoal {
+        const name = texts.Slice(id, 5, text.ByteLen(id))
+        finishBackgroundGoal(state.directory, name, result)
+        return
+    }
+    writeTaskResult(state.directory, id, result)
+    var body = shortGoalText(result.output, 400)
+    if body == "" { body = "Done." if result.ok else "It did not finish." }
+    discard showNotification(announcement {
+        title = text.Copy(title) body = body
+    })
+}
+
+fn backgroundArguments(id String, prompt String, forGoal bool) String {
+    const command = "sinty\0ask\0"
+    if forGoal return command + backgroundArgument(prompt) + "\0"
+    const body = prompt + backgroundNote()
+    command + "--conversation\0task-" + id + "\0" +
+        backgroundArgument(body) + "\0"
+}
+
+fn backgroundArgument(value String) String {
+    match text.Find(value, "\0") {
+        Some(end): texts.Slice(value, 0, end)
+        None: text.Copy(value)
+    }
+}
+
+fn backgroundNote() String {
+    "\n\nThis runs in the background while the user does something else. " +
+        "Do the work with the Sinty tools, read every change back, and " +
+        "never claim something is done that you did not read back. " +
+        "Anything that cannot be undone still waits for the user's " +
+        "confirmation. For work of more than one step, keep a plan with " +
+        "plan_save and mark each step with plan_step, so it can continue " +
+        "after a restart. End with one short paragraph saying what you did."
+}

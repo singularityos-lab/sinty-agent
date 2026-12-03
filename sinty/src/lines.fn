@@ -1,0 +1,84 @@
+package main
+
+import linux
+import std.bytes
+import std.text
+
+// Holds the buffer pointer updated by getline.
+struct LineBuffer {
+    // Points to the storage owned by the reader.
+    Data *u8
+}
+
+struct lineReader {
+    stream *void
+    buffer LineBuffer
+    capacity usize
+}
+
+extern c fn duplicate(fd i32) i32 as dup
+extern c fn openStream(fd i32, mode *const u8) *void as fdopen
+extern c fn closeStream(stream *void) i32 as fclose
+extern c fn readLineNative(
+    &buffer LineBuffer,
+    &capacity usize,
+    stream *void
+) isize as getline
+
+fn openLines(fd i32) Option<lineReader> {
+    const copy = duplicate(fd)
+    if copy < 0 return .None
+    // SAFETY: fdopen owns the duplicate on success only.
+    unsafe {
+        const stream = openStream(copy, cString("r"))
+        if isNull(stream) {
+            linux.CloseDescriptor(copy)
+            return .None
+        }
+        return .Some(lineReader {
+            stream = stream
+            buffer = LineBuffer { Data = null<*u8>() }
+            capacity = 0
+        })
+    }
+}
+
+fn closeLines(reader lineReader) void {
+    // SAFETY: the stream and optional getline buffer belong to the reader.
+    unsafe {
+        discard closeStream(reader.stream)
+        freeText(reader.buffer.Data)
+    }
+}
+
+fn inputLine(&reader lineReader) Result<Option<String>, String> {
+    // SAFETY: getline updates the two buffer fields and returns bytes read.
+    unsafe {
+        var buffer = reader.buffer
+        var capacity = reader.capacity
+        const count = readLineNative(&buffer, &capacity, reader.stream)
+        reader.buffer = buffer
+        reader.capacity = capacity
+        if count <= 0 return .Ok(.None)
+        const length = usize.From(count) else { return .Ok(.None) }
+        if *(buffer.Data + length - 1) != 10 return .Ok(.None)
+        const data = bytes.CopyFromRaw(buffer.Data, u64.From(length - 1))
+        else { return .Err("parse error") }
+        const value = data.Text() else { return .Err("parse error") }
+        return .Ok(.Some(value))
+    }
+}
+
+fn trimInput(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && inputSpace(value, start) { start += 1 }
+    while end > start && inputSpace(value, end - 1) { end -= 1 }
+    const result = text.Slice(value, start, end) else { return "" }
+    result
+}
+
+fn inputSpace(value String, index u64) bool {
+    const code = text.ByteAt(value, index) else { return false }
+    code == 32 || code == 13
+}

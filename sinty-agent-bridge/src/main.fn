@@ -1,0 +1,11 @@
+package main
+
+import sinty.relay
+
+fn main(args [String]) i32 {
+    if len(args) == 0 || len(args[0]) >= 108 return 2
+    const fd = relay.ConnectUnix(args[0], 0)
+    if fd < 0 || !relay.SendToken(fd, false) return 1
+    if relay.Run(fd) < 0 return 1
+    0
+}

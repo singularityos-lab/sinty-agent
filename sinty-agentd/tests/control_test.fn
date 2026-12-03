@@ -1,0 +1,58 @@
+package main
+
+
+test "configuration clamps autopilot and untrusted callers can lower mode" {
+    var control = newControl()
+    readControl(&control, "{\"mode\":\"autopilot\",\"background\":true}")
+    expect(control.background)
+    expect(controlStatus(control, "") ==
+        "{\"mode\":\"auto\",\"stopped\":false,\"waiting\":0," +
+        "\"risk\":\"\",\"remote\":\"\"}")
+    expect(!setControlMode(&control, .Autopilot, false))
+    expect(setControlMode(&control, .Plan, false))
+    expect(setControlMode(&control, .Autopilot, true))
+    readControl(&control, "{\"mode\":\"ask\",\"background\":\"invalid\"}")
+    expect(!control.background)
+    expect(controlStatus(control, "") ==
+        "{\"mode\":\"ask\",\"stopped\":false,\"waiting\":0," +
+        "\"risk\":\"\",\"remote\":\"\"}")
+}
+
+test "confirmation IDs serialize requests and Stop denies a waiting call" {
+    var control = newControl()
+    const id = beginPermission(&control, .Irreversible)
+    expect(id == 1)
+    expect(beginPermission(&control, .Read) == 0)
+    expect(!answerPermission(&control, id + 1, .Allow))
+    expect(controlStatus(control, "phone") ==
+        "{\"mode\":\"ask\",\"stopped\":false,\"waiting\":1," +
+        "\"risk\":\"irreversible\",\"remote\":\"phone\"}")
+    expect(answerPermission(&control, id, .Allow))
+    control.stopped = true
+    match closePermission(&control) {
+        Deny: {}
+        _: panic("Stop must deny a waiting call")
+    }
+    expect(beginPermission(&control, .Undoable) == 2)
+}
+
+test "session confirmation promotes outsiders and keeps guest restrictions" {
+    var guest = agentSession {
+        kind = .Guest tainted = false peer = "dsh" owner = "" device = ""
+    }
+    var outsider = agentSession {
+        kind = .Outsider tainted = false peer = "test" owner = "" device = ""
+    }
+    var control = newControl()
+    expect(setControlMode(&control, .Autopilot, true))
+    elevateSession(&guest, .Session)
+    elevateSession(&outsider, .Session)
+    match sessionVerdict(control, guest, .Read, "app_invoke") {
+        Confirm: {}
+        _: panic("a guest still needs confirmation")
+    }
+    match sessionVerdict(control, outsider, .Read, "app_invoke") {
+        Run: {}
+        _: panic("an approved outsider is trusted")
+    }
+}

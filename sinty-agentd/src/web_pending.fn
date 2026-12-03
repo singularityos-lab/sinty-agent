@@ -1,0 +1,430 @@
+package main
+
+import busservice
+import gojson
+import sinty.agent
+import std.collections
+import std.text
+import texts
+
+struct webDownload {
+    folder String
+    name String
+}
+
+struct webSearch {
+    query String
+    limit i32
+}
+
+struct webImages {
+    query String
+    escaped String
+    limit i32
+    results texts.List
+}
+
+enum webStep {
+    Page(u64)
+    Download(webDownload)
+    Saved(webSave)
+    Search(webSearch)
+    ImageLanding(webImages)
+    ImageResults(webImages)
+    ImageCommons(webImages)
+    Embedding(embeddingJob)
+}
+
+struct webPlan {
+    url String
+    form String
+    limit u64
+    step webStep
+}
+
+enum webProgress {
+    Done(agent.Outcome)
+    Fetch(webPlan)
+    Write(webSave)
+    Embed(embeddingPlan)
+}
+
+struct pendingWebCall {
+    slot *void
+    request toolPermission
+    verdict String
+    step webStep
+    cancelled bool
+}
+
+fn executeWebTool(
+    &bus busservice.Bus,
+    &state controlService,
+    request toolPermission,
+    verdict String
+) Option<agent.Outcome> {
+    const started = beginWebTool(request)
+    const plan = started else why {
+        return .Some(completeWebTool(&bus, &state, request, verdict,
+            agent.Failure(why)))
+    }
+    // SAFETY: an initial request has no completed native slot to release.
+    unsafe {
+        return executeWebProgress(&bus, &state, request, verdict,
+            null<*void>(), .Fetch($plan))
+    }
+}
+
+fn executeWebProgress(
+    &bus busservice.Bus,
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    slot *void,
+    $progress webProgress
+) Option<agent.Outcome> {
+    const result = runWebProgress(&state, request, verdict, slot, $progress)
+    match result {
+        Some(outcome): .Some(completeWebTool(&bus, &state, request, verdict,
+            outcome))
+        None: .None
+    }
+}
+
+fn beginWebTool(request toolPermission) Result<webPlan, String> {
+    const data = agent.ReadDocument(request.args) else {
+        return .Err("invalid arguments")
+    }
+    if request.name == "web_search" return planWebSearch(data)
+    if request.name == "web_images" return planWebImages(data)
+    if request.name == "wallpaper_set" return planWallpaperDownload(data)
+    const url = requiredText(data, "url") else why { return .Err(why) }
+    if request.name == "web_download" return planWebDownload(data, url)
+    if !webAddress(url) {
+        return .Err("only http and https addresses can be read")
+    }
+    .Ok(webPlan {
+        url = url form = "" limit = 8388608 step = .Page(webReadOffset(data))
+    })
+}
+
+fn planWebDownload(args gojson.Decoder, url String) Result<webPlan, String> {
+    downloadPlan(url, webDownloadFolder(args), argumentOrEmpty(args, "name"))
+}
+
+fn planWallpaperDownload(args gojson.Decoder) Result<webPlan, String> {
+    const url = requiredText(args, "url") else {
+        return .Err("give the path of a picture or its web address")
+    }
+    downloadPlan(url, userWebDirectory(4, "Pictures") + "/Wallpapers", "")
+}
+
+fn downloadPlan(url String, folder String, name String)
+Result<webPlan, String> {
+    if !webAddress(url) {
+        return .Err("only http and https addresses can be saved")
+    }
+    .Ok(webPlan {
+        url = text.Copy(url) form = "" limit = webDownloadLimit()
+        step = .Download(webDownload {
+            folder = text.Copy(folder) name = text.Copy(name)
+        })
+    })
+}
+
+fn planWebSearch(args gojson.Decoder) Result<webPlan, String> {
+    const query = argumentOrEmpty(args, "query")
+    if query == "" return .Err("missing query")
+    const form = "q=" + webSearchEscape(query) + "&kl=wt-wt"
+    .Ok(webPlan {
+        url = "https://html.duckduckgo.com/html/"
+        form = form limit = 8388608
+        step = .Search(webSearch {
+            query = query limit = webSearchCount(args, 10, 25)
+        })
+    })
+}
+
+fn planWebImages(args gojson.Decoder) Result<webPlan, String> {
+    const query = argumentOrEmpty(args, "query")
+    if query == "" return .Err("missing query")
+    const escaped = webSearchEscape(query)
+    const work = webImages {
+        query = query escaped = text.Copy(escaped)
+        limit = webSearchCount(args, 12, 30) results = texts.NewList()
+    }
+    if nearbyFlag(args, "free_only") != 0 {
+        return .Ok(planCommonsImages($work))
+    }
+    .Ok(webPlan {
+        url = duckWebImageLanding(escaped) form = "" limit = 2097152
+        step = .ImageLanding($work)
+    })
+}
+
+fn planCommonsImages($work webImages) webPlan {
+    const endpoint = commonsWebImageEndpoint(work.escaped, work.limit)
+    webPlan {
+        url = endpoint form = "" limit = 4194304 step = .ImageCommons($work)
+    }
+}
+
+fn runWebProgress(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    slot *void,
+    $progress webProgress
+) Option<agent.Outcome> {
+    match $progress {
+        Done(outcome): {
+            if !isNull(slot) { releaseWebFetch(webSlot(slot)) }
+            .Some(outcome)
+        }
+        Fetch(plan): {
+            if !isNull(slot) { releaseWebFetch(webSlot(slot)) }
+            startWebPlan(&state, request, verdict, $plan)
+        }
+        Embed(plan): {
+            if !isNull(slot) { releaseWebFetch(webSlot(slot)) }
+            const embeddingPlan { body, job } = $plan
+            const next = startEmbeddingPost(body) else {
+                return resumeUnsentWebStep(&state, request, verdict,
+                    .Embedding($job))
+            }
+            queueWebStep(&state, request, verdict, next, .Embedding($job))
+            .None
+        }
+        Write(save): {
+            queueWebStep(&state, request, verdict, slot, .Saved($save))
+            .None
+        }
+    }
+}
+
+fn queueWebStep(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    slot *void,
+    $step webStep
+) void {
+    state.webCalls.Enqueue(pendingWebCall {
+        slot = slot request = copyToolPermission(request)
+        verdict = text.Copy(verdict)
+        step = $step cancelled = false
+    })
+}
+
+fn startWebPlan(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    $plan webPlan
+) Option<agent.Outcome> {
+    const webPlan { url, form, limit, step } = $plan
+    match startWebFetch(url, form, limit) {
+        Ok(slot): {
+            queueWebStep(&state, request, verdict, slot, $step)
+            .None
+        }
+        Err(_): resumeUnsentWebStep(&state, request, verdict, $step)
+    }
+}
+
+fn resumeUnsentWebStep(
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    $step webStep
+) Option<agent.Outcome> {
+    // SAFETY: a failed scheduling attempt has no native slot to release.
+    unsafe {
+        const next = resumeWebTool(&state.embeddings, $step, null<*void>())
+        return runWebProgress(&state, request, verdict, null<*void>(), $next)
+    }
+}
+
+fn resumeWebTool(&cache embeddingCache, $step webStep, slot *void)
+webProgress {
+    match $step {
+        Page(offset): {
+            const page = webFetchResult(slot) else {
+                return .Done(agent.Failure(
+                    "the page could not be loaded: " +
+                    "check the address or the connection"))
+            }
+            .Done(readWebReply(page, offset))
+        }
+        Download(target): beginWebSave(slot, target)
+        Saved(save): .Done(finishWebSave(slot, save))
+        Search(search): {
+            const page = webFetchResult(slot) else {
+                return .Done(agent.Failure(
+                    "the search engine could not be reached: " +
+                    "check the connection"))
+            }
+            .Done(searchWebReply(page, search.query, search.limit))
+        }
+        ImageLanding(work): resumeImageLanding($work, webFetchResult(slot))
+        ImageResults(work): resumeImageResults($work, webFetchResult(slot))
+        ImageCommons(work): finishCommonsImages($work, webFetchResult(slot))
+        Embedding(work): resumeEmbedding(&cache, $work,
+            embeddingPostResult(slot))
+    }
+}
+
+fn resumeImageLanding(
+    $work webImages,
+    $reply Result<webReply, String>
+) webProgress {
+    const page = $reply else { return .Fetch(planCommonsImages($work)) }
+    const token = duckImageToken(texts.MadeValid(page.body))
+    if token == "" || text.ByteLen(token) > 200 {
+        return .Fetch(planCommonsImages($work))
+    }
+    const endpoint = duckWebImageEndpoint(work.escaped, token)
+    .Fetch(webPlan {
+        url = endpoint form = "" limit = 4194304 step = .ImageResults($work)
+    })
+}
+
+fn resumeImageResults(
+    $work webImages,
+    $reply Result<webReply, String>
+) webProgress {
+    var job = $work
+    const limit = job.limit
+    match $reply {
+        Ok(page): { readDuckWebImages(&job.results, page, limit) }
+        Err(_): {}
+    }
+    if job.results.Len() < job.limit { return .Fetch(planCommonsImages($job)) }
+    .Done(webImageOutcome(job.query, job.results))
+}
+
+fn finishCommonsImages(
+    $work webImages,
+    $reply Result<webReply, String>
+) webProgress {
+    var job = $work
+    const limit = job.limit
+    match $reply {
+        Ok(page): { readCommonsWebImages(&job.results, page, limit) }
+        Err(_): {}
+    }
+    .Done(webImageOutcome(job.query, job.results))
+}
+
+fn serviceWebTools(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue
+) void {
+    if state.webCalls.IsEmpty() return
+    pumpBusCalls()
+    var remaining = state.webCalls.Len()
+    while remaining > 0 {
+        match state.webCalls.Dequeue() {
+            Some(item): {
+                if webFetchReady(webSlot(item.slot)) {
+                    finishWebTool(&bus, &state, &peers, &queue, $item)
+                } else {
+                    state.webCalls.Enqueue($item)
+                }
+            }
+            None: { break }
+        }
+        remaining -= 1
+    }
+}
+
+fn finishWebTool(
+    &bus busservice.Bus,
+    &state controlService,
+    &peers collections.Queue<daemonPeer>,
+    &queue approvalQueue,
+    $item pendingWebCall
+) void {
+    const pendingWebCall { slot, request, verdict, step, cancelled } = $item
+    const progress webProgress = if cancelled {
+        discardWebSave(step)
+        const message = if request.name == "files_search" {
+            "the file search was cancelled"
+        } else { "the web request was cancelled" }
+        .Done(agent.Failure(message))
+    } else {
+        resumeWebTool(&state.embeddings, $step, slot)
+    }
+    const result = executeWebProgress(&bus, &state, request, verdict,
+        slot, $progress)
+    match result {
+        Some(outcome): {
+            finishDeferredTool(&bus, &state, &peers, &queue, request, outcome)
+        }
+        None: {}
+    }
+}
+
+fn completeWebTool(
+    &bus busservice.Bus,
+    &state controlService,
+    request toolPermission,
+    verdict String,
+    outcome agent.Outcome
+) agent.Outcome {
+    const result = if request.name == "wallpaper_set" && !outcome.Failed {
+        applyDownloadedWallpaper(&state.journal, request.args, outcome)
+    } else { justTool(outcome) }
+    completeTool(&bus, &state, request.name, request.args,
+        verdict, request.owner, result)
+}
+
+fn cancelPeerWebTools(&state controlService, serial u64) void {
+    var count = state.webCalls.Len()
+    while count > 0 {
+        match state.webCalls.Dequeue() {
+            Some(item): {
+                var job = $item
+                if job.request.peer == serial {
+                    job.cancelled = true
+                    cancelWebFetch(webSlot(job.slot))
+                }
+                state.webCalls.Enqueue($job)
+            }
+            None: { break }
+        }
+        count -= 1
+    }
+}
+
+fn closeWebTools(&state controlService) void {
+    while !state.webCalls.IsEmpty() {
+        match state.webCalls.Dequeue() {
+            Some(item): {
+                cancelWebFetch(webSlot(item.slot))
+                drainWebFetch(webSlot(item.slot))
+                discardWebSave(item.step)
+                releaseWebFetch(webSlot(item.slot))
+            }
+            None: { break }
+        }
+    }
+}
+
+fn drainWebFetch(slot *WebFetchSlot) void {
+    // SAFETY: the cancelled slot stays live until its GIO callback returns.
+    unsafe {
+        while !webFetchReady(slot) {
+            discard nextGioEvent(null<*void>(), 1)
+        }
+    }
+}
+
+fn discardWebSave(step webStep) void {
+    match step {
+        Saved(save): discardWebFile(save.file)
+        _: {}
+    }
+}

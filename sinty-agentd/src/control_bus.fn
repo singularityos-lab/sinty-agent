@@ -1,0 +1,364 @@
+package main
+
+import busservice
+import dbus
+import sinty.agent
+import std.collections
+import std.env
+import std.format
+import std.fs
+import std.text
+import texts
+
+extern c fn controlClock() i64 as g_get_monotonic_time
+
+struct controlService {
+    control agentControl
+    work backgroundWork
+    embeddings embeddingCache
+    grants grantTable
+    journal agent.Journal
+    display waylandDesktop
+    appWindows own collections.Queue<appWindow>
+    nextAppPoll i64
+    busCalls own collections.Queue<pendingBusCall>
+    webCalls own collections.Queue<pendingWebCall>
+    clipReads own collections.Queue<clipboardRead>
+    clipDeadline i64
+    nextClipToken u64
+    clipboardSocket i32
+    clipboardBusy bool
+    directory String
+    receipts String
+    remote String
+    remoteCount u32
+    nextPeer u64
+}
+
+fn newService(directory String) controlService {
+    controlService {
+        control = newControl()
+        work = newBackground()
+        embeddings = newEmbeddingCache()
+        grants = newGrants()
+        journal = agent.NewJournal()
+        display = newDisplay()
+        appWindows = collections.NewQueue<appWindow>()
+        nextAppPoll = 0
+        busCalls = collections.NewQueue<pendingBusCall>()
+        webCalls = collections.NewQueue<pendingWebCall>()
+        clipReads = collections.NewQueue<clipboardRead>()
+        clipDeadline = 0
+        nextClipToken = clipboardTokenStart()
+        clipboardSocket = -1 clipboardBusy = false
+        directory = text.Copy(directory)
+        receipts = directory + "/receipts.jsonl"
+        remote = ""
+        remoteCount = 0
+        nextPeer = 1
+    }
+}
+
+fn daemonBusPath() String {
+    const fallback = "/run/user/" + format.U64(u64.From(realUID())) + "/bus"
+    const configured = env.Get("DBUS_SESSION_BUS_ADDRESS")
+    else { return fallback }
+    match configured {
+        Some(address): busservice.SocketPath(address, fallback)
+        None: fallback
+    }
+}
+
+fn openDaemonBus() Result<own busservice.Bus, String> {
+    const connected = busservice.Connect(daemonBusPath())
+    else { return .Err("no session bus") }
+    var bus = connected
+    if !bus.HoldTermination() return .Err("cannot hold termination signals")
+    const owner = bus.RequestName("dev.sinty.Agent", dbus.DoNotQueue())
+    else { return .Err("lost dev.sinty.Agent") }
+    match owner {
+        PrimaryOwner: .Ok(bus)
+        _: .Err("lost dev.sinty.Agent")
+    }
+}
+
+fn agentObject() busservice.Object {
+    busservice.Object {
+        Path = "/dev/sinty/Agent"
+        Interface = "dev.sinty.Agent1"
+        Methods = "GetStatus SetMode GrantSession RemoteGrant Stop Resume " +
+            "Answer AllowSession ListChanges Undo OpenGuestBridge " +
+            "OpenGrantedBridge"
+    }
+}
+
+fn describeAgent(object busservice.Object) String {
+    var schema = busservice.NewIntrospection(object.Path)
+    schema.Properties()
+    schema.Introspectable()
+    schema.Peer()
+    schema.Interface(object.Interface)
+    schema.Method("GetStatus")
+    schema.Out("status", "s")
+    schema.Method("SetMode")
+    schema.In("mode", "s")
+    schema.Method("OpenGuestBridge")
+    schema.Out("socket", "s")
+    schema.Out("bridge", "s")
+    schema.Method("OpenGrantedBridge")
+    schema.In("token", "s")
+    schema.Out("socket", "s")
+    schema.Out("bridge", "s")
+    schema.Method("GrantSession")
+    schema.Out("token", "s")
+    schema.Method("RemoteGrant")
+    schema.In("device", "s")
+    schema.Out("token", "s")
+    schema.Method("Stop")
+    schema.Method("Resume")
+    schema.Method("Answer")
+    schema.In("id", "u")
+    schema.In("allow", "b")
+    schema.Method("AllowSession")
+    schema.In("id", "u")
+    schema.Method("ListChanges")
+    schema.Out("changes", "s")
+    schema.Method("Undo")
+    schema.In("id", "u")
+    schema.Out("result", "s")
+    schema.Signal("Working")
+    schema.Carries("who", "s")
+    schema.Carries("tool", "s")
+    schema.Signal("Step")
+    schema.Carries("who", "s")
+    schema.Carries("tool", "s")
+    schema.Carries("subject", "s")
+    schema.Signal("PointerAt")
+    schema.Carries("x", "i")
+    schema.Carries("y", "i")
+    schema.Carries("who", "s")
+    schema.Signal("ActionDone")
+    schema.Carries("tool", "s")
+    schema.Carries("outcome", "s")
+    schema.Signal("ChangeRecorded")
+    schema.Carries("id", "u")
+    schema.Carries("app", "s")
+    schema.Carries("summary", "s")
+    schema.Signal("IntentDone")
+    schema.Carries("app", "s")
+    schema.Carries("intent", "s")
+    schema.Carries("args", "s")
+    schema.Carries("result", "s")
+    schema.Signal("RemoteChanged")
+    schema.Carries("device", "s")
+    schema.Signal("ConfirmRequested")
+    schema.Carries("id", "u")
+    schema.Carries("text", "s")
+    schema.Signal("ConfirmClosed")
+    schema.Carries("id", "u")
+    schema.Text()
+}
+
+fn busPID(&bus busservice.Bus, sender String) i32 {
+    const pid = bus.ConnectionProcess(sender) else { return 0 }
+    const value = i32.From(pid) else { return 0 }
+    value
+}
+
+fn busCaller(
+    &bus busservice.Bus,
+    member String,
+    sender String,
+    testTrust String,
+    testRemote String
+) bool {
+    const pid = busPID(&bus, sender)
+    if agent.Trusted(pid, testTrust) return true
+    if member == "SetMode" || member == "Resume" || member == "Answer" ||
+        member == "AllowSession" || member == "RemoteGrant" {
+        return agent.Remote(pid, testRemote)
+    }
+    false
+}
+
+fn busText(call dbus.Message) Result<String, String> {
+    if call.Signature != "s" return .Err("invalid arguments")
+    match call.Arguments() {
+        Some(value): {
+            var args = value
+            const source = args.String()
+            if args.Failed() || args.Remaining() != 0 {
+                return .Err("invalid arguments")
+            }
+            return .Ok(source)
+        }
+        None: .Err("invalid arguments")
+    }
+}
+
+fn modeReply(
+    &state controlService,
+    call dbus.Message,
+    trusted bool
+) own dbus.Message {
+    const value = busText(call) else {
+        return busservice.InvalidArguments(call)
+    }
+    match agent.ParseMode(value) {
+        Some(mode): {
+            if setControlMode(&state.control, mode, trusted) {
+                return dbus.NewReturn(call)
+            }
+            return busservice.Denied(
+                call, "only the desktop shell can raise the mode"
+            )
+        }
+        None: dbus.NewFailure(
+            call, "org.freedesktop.DBus.Error.InvalidArgs", "unknown mode"
+        )
+    }
+}
+
+fn grantsReply(
+    &state controlService,
+    call dbus.Message,
+    allowed bool
+) own dbus.Message {
+    var device = ""
+    if call.Member == "RemoteGrant" {
+        if !allowed {
+            return busservice.Denied(call,
+                "only the desktop or a paired device service can do this")
+        }
+        const value = busText(call) else {
+            return busservice.InvalidArguments(call)
+        }
+        device = texts.Trim(value)
+        if device == "" {
+            return dbus.NewFailure(
+                call, "org.freedesktop.DBus.Error.InvalidArgs",
+                "the device needs a name"
+            )
+        }
+    }
+    if !allowed return denyDesktop(call)
+    const token = issueGrant(
+        &state.grants, controlClock(), call.Sender, device
+    ) else problem { return busservice.Failed(call, problem) }
+    busservice.TextReply(call, token)
+}
+
+fn denyDesktop(call dbus.Message) own dbus.Message {
+    busservice.Denied(call, "only the desktop shell can do this")
+}
+
+fn answerReply(&state controlService, call dbus.Message) own dbus.Message {
+    const session = call.Member == "AllowSession"
+    const signature = "u" if session else "ub"
+    if call.Signature != signature return busservice.InvalidArguments(call)
+    match call.Arguments() {
+        None: busservice.InvalidArguments(call)
+        Some(reader): {
+            var args = reader
+            const id = args.Uint32()
+            var answer permission = .Session
+            if !session {
+                const allow = args.Bool()
+                answer = .Allow if allow else .Deny
+            }
+            if args.Failed() || args.Remaining() != 0 {
+                return busservice.InvalidArguments(call)
+            }
+            discard answerPermission(&state.control, id, answer)
+            return dbus.NewReturn(call)
+        }
+    }
+}
+
+fn stateMethod(
+    &state controlService,
+    call dbus.Message,
+    allowed bool
+) own dbus.Message {
+    if call.Member == "GetStatus" {
+        return busservice.TextReply(call,
+            controlStatus(state.control, state.remote))
+    }
+    if call.Member == "SetMode" return modeReply(&state, call, allowed)
+    if call.Member == "GrantSession" || call.Member == "RemoteGrant" {
+        return grantsReply(&state, call, allowed)
+    }
+    if call.Member == "Stop" {
+        state.control.stopped = true
+        return dbus.NewReturn(call)
+    }
+    if !allowed return denyDesktop(call)
+    stateSteering(&state, call)
+}
+
+fn stateSteering(&state controlService, call dbus.Message)
+own dbus.Message {
+    if call.Member == "Resume" {
+        state.control.stopped = false
+        return dbus.NewReturn(call)
+    }
+    if call.Member == "ListChanges" {
+        return busservice.TextReply(call, state.journal.ListJson())
+    }
+    if call.Member == "Undo" return undoReply(&state, call)
+    answerReply(&state, call)
+}
+
+fn trustedForMethod(
+    &bus busservice.Bus,
+    call dbus.Message,
+    testTrust String,
+    testRemote String
+) bool {
+    if call.Member == "GetStatus" || call.Member == "Stop" return false
+    busCaller(&bus, call.Member, call.Sender, testTrust, testRemote)
+}
+
+fn routeControl(
+    &bus busservice.Bus,
+    &state controlService,
+    call dbus.Message,
+    testTrust String,
+    testRemote String
+) own dbus.Message {
+    const object = agentObject()
+    match object.Route(call) {
+        Introspect: object.Described(call, describeAgent(object))
+        Peer: busservice.PeerReply(call, agentMachineID())
+        Properties: object.ReadOnly(call, busservice.NoValues())
+        Method: {
+            const trusted = trustedForMethod(&bus, call, testTrust, testRemote)
+            return stateMethod(&state, call, trusted)
+        }
+        NoMethod: busservice.UnknownMethod(call)
+        NoInterface: busservice.UnknownInterface(call)
+    }
+}
+
+fn agentMachineID() String {
+    const machine = fs.ReadTextSync("/etc/machine-id", 128)
+    else { return "" }
+    texts.TrimSpace(machine)
+}
+
+fn remoteSignal(&bus busservice.Bus, device String) void {
+    const object = agentObject()
+    var signal = dbus.NewSignal(object.Path, object.Interface, "RemoteChanged")
+    const created = dbus.NewEncoder()
+    match created {
+        Some(encoder): {
+            var body = encoder
+            body.String(device)
+            if signal.SetArguments("s", $body) {
+                // A disconnected bus has nowhere to receive a signal.
+                discard bus.Send($signal)
+            }
+        }
+        None: {}
+    }
+}

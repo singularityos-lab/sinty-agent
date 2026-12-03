@@ -1,0 +1,71 @@
+package main
+
+import sinty.agent
+import std.bytes
+import texts
+
+extern c fn stringHash(key *const void) u32 as g_str_hash
+extern c fn stringEqual(left *const void, right *const void) i32 as g_str_equal
+extern c fn hashNew(
+    hash extern c fn(*const void) u32,
+    equal extern c fn(*const void, *const void) i32,
+    freeKey extern c fn(*void) void,
+    freeValue extern c fn(*void) void
+) *void as g_hash_table_new_full
+extern c fn hashRelease(table *void) void as g_hash_table_unref
+extern c fn hashPut(table *void, key *void, value *void) i32
+as g_hash_table_insert
+extern c fn hashGet(table *void, key *const void) *const u8
+as g_hash_table_lookup
+
+fn newSessions() *void {
+    // SAFETY: each callback matches its GLib hash table callback ABI.
+    unsafe {
+        return hashNew(stringHash, stringEqual, freeText, freeText)
+    }
+}
+
+fn closeSessions(table *void) void {
+    // SAFETY: the table returned by newSessions holds one reference.
+    unsafe {
+        hashRelease(table)
+    }
+}
+
+fn newID() Result<String, String> {
+    const raw = bytes.Random(8) else { return .Err("cannot start session") }
+    .Ok("acp-" + texts.Hex(raw))
+}
+
+fn addSession(table *void, directory String) Result<String, String> {
+    const id = newID() else problem { return .Err(problem) }
+    // SAFETY: the table takes ownership of GLib allocated keys and values.
+    unsafe {
+        const key = terminated(id)
+        if isNull(key) return .Err("out of memory")
+        const value = terminated(agent.Quote(directory))
+        if isNull(value) {
+            freeText(key)
+            return .Err("out of memory")
+        }
+        discard hashPut(table, key, value)
+        return .Ok(id)
+    }
+}
+
+fn findSession(table *void, id String) Option<String> {
+    if !agent.ValidId(id) return .None
+    // SAFETY: the table owns the looked-up value until the next mutation.
+    unsafe {
+        const key = terminated(id)
+        if isNull(key) return .None
+        const value = hashGet(table, key)
+        freeText(key)
+        if isNull(value) return .None
+        const encoded = nativeText(value)
+        const decoder = agent.ReadDocument(encoded) else { return .None }
+        const directory = agent.TextOf(decoder, decoder.Root())
+        else { return .None }
+        return .Some(directory)
+    }
+}
