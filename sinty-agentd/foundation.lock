@@ -1,18 +1,22 @@
 format foundation.lock/v1
 root sinty.agentd 1.0.0
 target linux
-package busservice 0.1.17 sha256:6f55ae321c3357eeff57df9296751d6dfc66ccc644700816dac7e6a45fbd6027 registry foundation
-package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
+package busservice 0.1.19 sha256:95ff08469ba3596fe3ae7de2028a9bf568a776737fa28aa00287cc03613b6905 registry foundation
+package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d4a04635fe2 registry foundation
 package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
+package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
-package sinty.agent 1.0.0 sha256:2ef5144d98eaa8607e9969b635135dc2f6b59028e48d267d01aa64a9fb9d1a93 path ../core
-package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
-package wayland 0.1.2 sha256:f4c0609bf94f97f02ea0f6582b78910bd73eb1282f7dd090d9f68d85a26e70ce registry foundation
+package sinty.agent 1.0.0 sha256:a8c3b28c89b11592fb9b9d78b143d95f54e55ec470be81a719db1f6a3c4d7e5a path ../core
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package wayland 0.1.3 sha256:8d5a678afca1494bba8cf7734a33ec4a43a7d9f5240501c575d1c81001fe3008 registry foundation
 edge busservice dbus
 edge busservice linux
 edge busservice texts
+edge dbus gvariant
 edge gojson texts
+edge gvariant reals
+edge gvariant texts
 edge linux texts
 edge sinty.agent gojson
 edge sinty.agent linux
