@@ -2,11 +2,11 @@ format foundation.lock/v1
 root sinty.client 1.0.0
 target linux
 package gojson 0.1.0 sha256:cb7c8f5094976b932aa35a3ab81e48391c149270b9352836d8fead03a870dd22 registry foundation
-package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
-package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
+package linux 0.2.20 sha256:887a0da74bf6ea129168806b16dbd9c2d13f0626cb306fba11c3186c1b7be5ba registry foundation
+package reals 0.1.5 sha256:d3367b4b3f477dd2f021b2acf5dca46ae6a6b8dfa79ae07d300cbed926de5551 registry foundation
 package sinty.agent 1.0.0 sha256:a8c3b28c89b11592fb9b9d78b143d95f54e55ec470be81a719db1f6a3c4d7e5a path ../core
 package sinty.relay 1.0.0 sha256:7c3d77709f761a72dc15a85a9aa53c49a63c420fb708944247d3d33dbbba6c21 path ../relay
-package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
 edge gojson texts
 edge linux texts
 edge sinty.agent gojson
