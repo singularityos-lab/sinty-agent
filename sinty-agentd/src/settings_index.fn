@@ -240,7 +240,7 @@ fn indexedPages(args gojson.Decoder) agent.Outcome {
     const outcome = indexCall("Entries", .Empty)
     if outcome.Failed {
         return agent.Failure("the Settings index is not available: " +
-            "the Singularity shell is not running")
+            "the Sinty shell is not running")
     }
     const decoded = decodeIndexedRows(outcome.Text) else why {
         return agent.Failure(why)
