@@ -5,7 +5,7 @@ language 1
 fcs strict
 source src
 test_source tests
-dependency busservice ^0.1.19 registry foundation
+dependency busservice ^0.1.20 registry foundation
 dependency dbus ^0.1.5 registry foundation
 dependency gojson ^0.1.0 registry foundation
 dependency linux ^0.2.3 registry foundation

@@ -97,8 +97,12 @@ fn justTool(outcome agent.Outcome) toolResult {
     toolResult { outcome = copyOutcome(outcome) change = 0 }
 }
 
-fn undoTool(&journal agent.Journal, args gojson.Decoder) toolResult {
-    const result = resolveUndo(&journal, requestedUndo(args))
+fn undoTool(
+    &bus busservice.Bus,
+    &journal agent.Journal,
+    args gojson.Decoder
+) toolResult {
+    const result = resolveUndo(&bus, &journal, requestedUndo(args))
     if result.instruction != "" {
         return justTool(agent.Done(
                 "This change is undone by an intent: do it now. " +
@@ -108,6 +112,7 @@ fn undoTool(&journal agent.Journal, args gojson.Decoder) toolResult {
 }
 
 fn runDesktopTool(
+    &bus busservice.Bus,
     &state controlService,
     name String,
     args String
@@ -125,11 +130,15 @@ fn runDesktopTool(
     const parsed = agent.ReadDocument(args) else {
         return justTool(agent.Failure("invalid arguments"))
     }
-    runParsedTool(&state, name, parsed)
+    runParsedTool(&bus, &state, name, parsed)
 }
 
-fn runParsedTool(&state controlService, name String, parsed gojson.Decoder)
-toolResult {
+fn runParsedTool(
+    &bus busservice.Bus,
+    &state controlService,
+    name String,
+    parsed gojson.Decoder
+) toolResult {
     if name == "system_info" return justTool(systemInfo(&state.display))
     if name == "screen_capture" {
         return justTool(applyDisplayCapture(&state.display, parsed))
@@ -137,11 +146,15 @@ toolResult {
     if isWindowAction(name) {
         return justTool(applyDisplayWindow(&state.display, name, parsed))
     }
-    runParsedWorkTool(&state, name, parsed)
+    runParsedWorkTool(&bus, &state, name, parsed)
 }
 
-fn runParsedWorkTool(&state controlService, name String, parsed gojson.Decoder)
-toolResult {
+fn runParsedWorkTool(
+    &bus busservice.Bus,
+    &state controlService,
+    name String,
+    parsed gojson.Decoder
+) toolResult {
     if taskTool(name) return justTool(runTaskTool(state, name, parsed))
     if planTool(name) {
         return justTool(runPlanTool(state.directory, name, parsed))
@@ -154,7 +167,7 @@ toolResult {
     if name == "conversations" {
         return justTool(conversations(state.directory, parsed))
     }
-    runParsedDesktopTool(&state.journal, name, parsed)
+    runParsedDesktopTool(&bus, &state.journal, name, parsed)
 }
 
 fn runDesktopInput(&state controlService, name String, args String)
@@ -172,16 +185,19 @@ agent.Outcome {
 }
 
 fn runParsedDesktopTool(
+    &bus busservice.Bus,
     &journal agent.Journal,
     name String,
     parsed gojson.Decoder
 ) toolResult {
-    if name == "change_undo" return undoTool(&journal, parsed)
+    if name == "change_undo" return undoTool(&bus, &journal, parsed)
     if name == "wallpaper_set" return setWallpaper(&journal, parsed)
     if name == "app_intents" || name == "app_context" {
-        return appReadTool(name, parsed)
+        return appReadTool(&bus, name, parsed)
     }
-    if name == "app_invoke" return invokeAppTool(&journal, parsed)
+    if name == "app_invoke" {
+        return invokeAppTool(&bus, &journal, parsed)
+    }
     if name == "app_action" return justTool(appGtkAction(parsed))
     if isLaunchTool(name) return justTool(launchTool(name, parsed))
     if isProfilesTool(name) {
@@ -255,9 +271,13 @@ fn toolDelivery(
     copyOutcome(outcome)
 }
 
-fn toolRisk(name String, args String, base agent.Risk)
-Result<agent.Risk, String> {
-    if name == "app_invoke" return declaredIntentRisk(args)
+fn toolRisk(
+    &bus busservice.Bus,
+    name String,
+    args String,
+    base agent.Risk
+) Result<agent.Risk, String> {
+    if name == "app_invoke" return declaredIntentRisk(&bus, args)
     if name == "devices" return deviceToolRisk(args)
     .Ok(base)
 }
@@ -276,7 +296,7 @@ fn dispatchTool(
     const tool = agent.FindTool(name) else {
         return .Some(agent.Failure("unknown tool"))
     }
-    const risk = toolRisk(name, args, tool.Risk) else problem {
+    const risk = toolRisk(&bus, name, args, tool.Risk) else problem {
         const failed = agent.Failure(problem)
         receipt(state.receipts, name, args, "refuse", failed, 0)
         return .Some(failed)
@@ -395,7 +415,7 @@ fn executeTool(
         return .Some(completeTool(&bus, &state, tool.name, tool.args, verdict,
                 tool.owner, justTool(outcome)))
     }
-    const result = runDesktopTool(&state, tool.name, tool.args)
+    const result = runDesktopTool(&bus, &state, tool.name, tool.args)
     if tool.name == "pointer" {
         const at = replace state.display.pointerAt with .None
         match at {

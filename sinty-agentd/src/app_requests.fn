@@ -1,5 +1,7 @@
 package main
 
+import busservice
+import dbus
 import gojson
 import sinty.agent
 import std.text
@@ -51,15 +53,66 @@ fn appBusOverride(app String) String {
     }
 }
 
+fn listIntents(&bus busservice.Bus, app String) agent.Outcome {
+    appAgentCall(&bus, app, "ListIntents", texts.NewList())
+}
+
+// Calls an application over the connection that owns the agent's name:
+// applications refuse every other one.
 fn appAgentCall(
+    &bus busservice.Bus,
     app String,
     method String,
-    $args desktopArgs
+    args texts.List
 ) agent.Outcome {
     const target = appTarget(app, "dev.sinty.AppAgent1") else problem {
         return agent.Failure(problem)
     }
-    callDesktop(target, method, $args, "(s)", .Text, 120000)
+    var message = dbus.NewMethodCall(target.name, target.path,
+        target.interfaceName, method)
+    if args.Len() > 0 && !addTextArguments(&message, args) {
+        return agent.Failure("invalid arguments")
+    }
+    const answered = bus.CallWithin($message, 120000) else {
+        return agent.Failure("no session bus")
+    }
+    match answered {
+        Some(reply): appAnswer(reply)
+        None: agent.Failure("the application did not answer in time")
+    }
+}
+
+fn addTextArguments(&message dbus.Message, args texts.List) bool {
+    match dbus.NewEncoder() {
+        Some(encoder): {
+            var body = encoder
+            var signature = ""
+            var index = 0
+            while index < args.Len() {
+                body.String(args.At(index))
+                signature += "s"
+                index += 1
+            }
+            message.SetArguments(signature, $body)
+        }
+        None: false
+    }
+}
+
+fn appAnswer(reply dbus.Message) agent.Outcome {
+    if reply.IsFailure() {
+        return agent.Failure(busservice.ErrorText(reply))
+    }
+    if reply.Signature != "s" return agent.Failure("unexpected answer")
+    match reply.Arguments() {
+        Some(decoder): {
+            var reader = decoder
+            const written = reader.String()
+            if reader.Failed() return agent.Failure("unexpected answer")
+            agent.Done(written)
+        }
+        None: agent.Failure("unexpected answer")
+    }
 }
 
 fn appListActions(app String) String {
@@ -69,29 +122,34 @@ fn appListActions(app String) String {
     text.Copy(result.Text)
 }
 
-fn appIntents(app String) agent.Outcome {
-    const listed = appAgentCall(app, "ListIntents", .Empty)
+fn appIntents(&bus busservice.Bus, app String) agent.Outcome {
+    const listed = listIntents(&bus, app)
     var intents = "[]"
     if !listed.Failed { intents = text.Copy(listed.Text) }
     agent.Done("{\"intents\":" + intents + ",\"actions\":" +
         appListActions(app) + "}")
 }
 
-fn appReadTool(name String, args gojson.Decoder) toolResult {
+fn appReadTool(
+    &bus busservice.Bus,
+    name String,
+    args gojson.Decoder
+) toolResult {
     const app = requiredText(args, "app") else problem {
         return justTool(agent.Failure(problem))
     }
-    if name == "app_intents" return justTool(appIntents(app))
-    justTool(appAgentCall(app, "Context", .Empty))
+    if name == "app_intents" return justTool(appIntents(&bus, app))
+    justTool(appAgentCall(&bus, app, "Context", texts.NewList()))
 }
 
-fn declaredIntentRisk(args String) Result<agent.Risk, String> {
+fn declaredIntentRisk(&bus busservice.Bus, args String)
+Result<agent.Risk, String> {
     const decoder = agent.ReadDocument(args) else { return .Ok(.Irreversible) }
     const app = requiredText(decoder, "app") else { return .Ok(.Irreversible) }
     const intent = requiredText(decoder, "intent") else {
         return .Ok(.Irreversible)
     }
-    const listed = appAgentCall(app, "ListIntents", .Empty)
+    const listed = listIntents(&bus, app)
     if listed.Failed return .Ok(.Irreversible)
     const intents = agent.ReadDocument(listed.Text) else {
         return .Ok(.Irreversible)
@@ -150,22 +208,30 @@ fn compactAppList(decoder gojson.Decoder, value gojson.Value) String {
     written + "]"
 }
 
-fn invokeApplication(app String, intent String, payload String)
-agent.Outcome {
-    const pair = desktopPair {
-        first = text.Copy(intent) second = text.Copy(payload)
-    }
-    appAgentCall(app, "Invoke", .Two(pair))
+fn invokeApplication(
+    &bus busservice.Bus,
+    app String,
+    intent String,
+    payload String
+) agent.Outcome {
+    var args = texts.NewList()
+    args.Append(text.Copy(intent))
+    args.Append(text.Copy(payload))
+    appAgentCall(&bus, app, "Invoke", args)
 }
 
-fn invokeAppTool(&journal agent.Journal, args gojson.Decoder) toolResult {
+fn invokeAppTool(
+    &bus busservice.Bus,
+    &journal agent.Journal,
+    args gojson.Decoder
+) toolResult {
     const app = requiredText(args, "app") else problem {
         return justTool(agent.Failure(problem))
     }
     const intent = requiredText(args, "intent") else problem {
         return justTool(agent.Failure(problem))
     }
-    const outcome = invokeApplication(app, intent, appJson(args))
+    const outcome = invokeApplication(&bus, app, intent, appJson(args))
     if outcome.Failed return justTool(outcome)
     if appResultUnverified(outcome.Text) {
         const problem = "NOT DONE: the application read the result back " +
@@ -207,13 +273,17 @@ fn appGtkAction(args gojson.Decoder) agent.Outcome {
     callDesktop(target, "Activate", .Action(activation), "()", .Done, 120000)
 }
 
-fn undoAppAction(&journal agent.Journal, change agent.Change) undone {
-    const listed = invokeApplication(change.App, "app_actions", "{}")
+fn undoAppAction(
+    &bus busservice.Bus,
+    &journal agent.Journal,
+    change agent.Change
+) undone {
+    const listed = invokeApplication(&bus, change.App, "app_actions", "{}")
     if listed.Failed return noAppUndo(change.Id)
     const name = agent.UndoAction(listed.Text) else {
         return noAppUndo(change.Id)
     }
-    const result = invokeApplication(change.App, "app_action",
+    const result = invokeApplication(&bus, change.App, "app_action",
         "{\"name\":" + agent.Quote(name) + "}")
     if !result.Failed { journal.MarkUndone(change.Id) }
     undoResult(change.Id, result)

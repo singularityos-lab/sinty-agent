@@ -10,7 +10,16 @@ XML = """<node><interface name="dev.sinty.AppAgent1">
 INTENTS = [{"name": "note", "description": "n", "risk": "undoable", "schema": {}}, {"name": "send", "description": "s", "risk": "irreversible", "schema": {}}]
 calls = []
 
+def agent_owner(conn):
+    try:
+        return conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", GLib.Variant("(s)", ("dev.sinty.Agent",)), None, 0, 2000, None).unpack()[0]
+    except GLib.Error:
+        return ""
+
 def method(conn, sender, path, iface, name, params, inv):
+    if sender != agent_owner(conn):
+        inv.return_dbus_error("org.freedesktop.DBus.Error.AccessDenied", "only the system agent may call this")
+        return
     if name == "ListIntents":
         inv.return_value(GLib.Variant("(s)", (json.dumps(INTENTS),)))
     elif name == "Context":

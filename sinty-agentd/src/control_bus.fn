@@ -276,6 +276,7 @@ fn answerReply(&state controlService, call dbus.Message) own dbus.Message {
 }
 
 fn stateMethod(
+    &bus busservice.Bus,
     &state controlService,
     call dbus.Message,
     allowed bool
@@ -293,11 +294,14 @@ fn stateMethod(
         return dbus.NewReturn(call)
     }
     if !allowed return denyDesktop(call)
-    stateSteering(&state, call)
+    stateSteering(&bus, &state, call)
 }
 
-fn stateSteering(&state controlService, call dbus.Message)
-own dbus.Message {
+fn stateSteering(
+    &bus busservice.Bus,
+    &state controlService,
+    call dbus.Message
+) own dbus.Message {
     if call.Member == "Resume" {
         state.control.stopped = false
         return dbus.NewReturn(call)
@@ -305,7 +309,7 @@ own dbus.Message {
     if call.Member == "ListChanges" {
         return busservice.TextReply(call, state.journal.ListJson())
     }
-    if call.Member == "Undo" return undoReply(&state, call)
+    if call.Member == "Undo" return undoReply(&bus, &state, call)
     answerReply(&state, call)
 }
 
@@ -333,7 +337,7 @@ fn routeControl(
         Properties: object.ReadOnly(call, busservice.NoValues())
         Method: {
             const trusted = trustedForMethod(&bus, call, testTrust, testRemote)
-            return stateMethod(&state, call, trusted)
+            return stateMethod(&bus, &state, call, trusted)
         }
         NoMethod: busservice.UnknownMethod(call)
         NoInterface: busservice.UnknownInterface(call)

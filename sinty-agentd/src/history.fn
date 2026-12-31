@@ -41,7 +41,11 @@ fn changeId(value u32) String {
     format.U64(u64.From(value))
 }
 
-fn resolveUndo(&journal agent.Journal, id u32) undone {
+fn resolveUndo(
+    &bus busservice.Bus,
+    &journal agent.Journal,
+    id u32
+) undone {
     const lookup = lookupUndo(journal, id)
     const change = lookup else { return noUndo() }
     if change.Undone return noUndo()
@@ -49,7 +53,7 @@ fn resolveUndo(&journal agent.Journal, id u32) undone {
         Setting: undoSetting(&journal, change)
         Instruction: undoInstruction(&journal, change)
         Profile: undoProfile(&journal, change)
-        CtrlZ: undoAppAction(&journal, change)
+        CtrlZ: undoAppAction(&bus, &journal, change)
     }
 }
 
@@ -108,7 +112,11 @@ fn undoDocument(result undone) String {
         instruction + "}"
 }
 
-fn undoReply(&state controlService, call dbus.Message) own dbus.Message {
+fn undoReply(
+    &bus busservice.Bus,
+    &state controlService,
+    call dbus.Message
+) own dbus.Message {
     if call.Signature != "u" return busservice.InvalidArguments(call)
     const arguments = call.Arguments()
     match arguments {
@@ -118,7 +126,7 @@ fn undoReply(&state controlService, call dbus.Message) own dbus.Message {
             if args.Failed() || args.Remaining() != 0 {
                 return busservice.InvalidArguments(call)
             }
-            const result = resolveUndo(&state.journal, id)
+            const result = resolveUndo(&bus, &state.journal, id)
             receipt(state.receipts, "change_undo", changeId(result.id),
                 "user", result.outcome, result.id)
             return busservice.TextReply(call, undoDocument(result))
